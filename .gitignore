@@ -1,0 +1,11 @@
+# Local config (holds the API key; regenerated with defaults on first run)
+config.json
+
+# Runtime data: projects, logs, indexes, token usage, embedding model cache
+data/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/

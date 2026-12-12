@@ -1,0 +1,5 @@
+textual[syntax]>=0.60   # TUI, plus syntax highlighting in the editor/diff screens
+textual-plotext        # token graph in the side panel (optional)
+httpx                  # inference client and WebFetch
+ddgs                   # WebSearch
+psutil                 # system specs panel
