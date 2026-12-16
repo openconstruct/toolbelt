@@ -213,3 +213,65 @@ def test_web_fetch_connects_to_the_checked_address(monkeypatch):
     assert str(seen[0].url) == "https://93.184.216.34:8443/x?q=1"
     assert seen[0].headers["host"] == "example.test:8443"
     assert seen[0].extensions["sni_hostname"] == "example.test"
+
+
+@pytest.mark.parametrize("name,args", [
+    ("Edit", dict(path="a", old="x", new="y", replace_all="false")),
+    ("Write", dict(path="a", content=None)),
+    ("Write", dict(path="a", file_path="b", content="")),
+    ("Read", dict(path="a", offset=True)),
+    ("Read", dict(path="a", offset=-1)),
+    ("Grep", dict(pattern="x", output_mode="bad")),
+    ("Bash", dict(command="echo", timeout_s=float("nan"))),
+    ("Bash", dict(command="echo", unexpected=True)),
+    ("log_dates", []),
+])
+def test_invalid_args_never_enter_tool(ctx, name, args, monkeypatch):
+    monkeypatch.setitem(tools._IMPL, name, lambda *_: pytest.fail("bad call ran"))
+    assert "not run" in asyncio.run(tools.dispatch(ctx, name, args))
+
+
+@pytest.mark.parametrize("rg", [False, True])
+def test_grep_compatible_model_args_and_paging(ctx, monkeypatch, rg):
+    if rg and not shutil.which("rg"):
+        pytest.skip("ripgrep not installed")
+    monkeypatch.setattr(tools, "_have", lambda exe: rg)
+    src = ctx.workspace / "source dir"
+    src.mkdir()
+    code = src / "foo:1.py"
+    code.write_text("Call(1)\nCall(2)\n")
+    (src / "other.txt").write_text("Call(3)\n")
+    args = tools.validate_args("Grep", {"query": "call(", "path": "source dir/*.py",
+                                        "-i": True, "-F": True, "-n": False, "limit": 1})
+    first = tools.fs_grep(ctx, **args)
+    assert first.startswith(f"{code}:Call(1)") and "offset=1" in first
+    assert tools.fs_grep(ctx, **args, offset=1) == f"{code}:Call(2)"
+    assert "past" in tools.fs_grep(ctx, **args, offset=2)
+    assert tools.fs_grep(ctx, **args, output_mode="count") == f"{code}:2"
+    assert tools.fs_grep(ctx, **args, output_mode="files_with_matches") == str(code)
+    with pytest.raises(ValueError, match="not a file or directory"):
+        tools.fs_grep(ctx, "Call", "nonexistent")
+    with pytest.raises(RuntimeError, match="literal=true"):
+        tools.fs_grep(ctx, "Call(")
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="ripgrep unavailable")
+def test_grep_ignored_files_and_lookaround(ctx):
+    root = ctx.workspace
+    (root / ".git").mkdir()
+    (root / ".gitignore").write_text("hidden.py\n")
+    (root / "hidden.py").write_text("match(42)\n")
+    (root / ".env").write_text("match(secret)\n")
+    (root / ".diff").mkdir()
+    (root / ".diff" / "old.py").write_text("match(old)\n")
+    assert "no_ignore=true" in tools.fs_grep(ctx, "match")
+    result = tools.fs_grep(ctx, r"match(?=\()", no_ignore=True)
+    assert "match(42)" in result and "secret" not in result and "old" not in result
+
+
+def test_grep_reports_incomplete_output(ctx, monkeypatch):
+    monkeypatch.setattr(tools, "run_process", lambda *a, **kw: {
+        "stdout": str(ctx.workspace / "file") + "\x001:partial", "stderr": "",
+        "timed_out": False, "truncated": True, "exit_code": 0})
+    output = tools.fs_grep(ctx, "token")
+    assert "Incomplete search" in output and "partial" not in output

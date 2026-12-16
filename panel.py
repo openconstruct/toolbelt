@@ -17,6 +17,7 @@ from textual.widgets import Static
 
 import config
 import context
+import limits
 
 try:
     import psutil
@@ -212,8 +213,9 @@ class SidePanel(Vertical):
         scr = self.chat
         prov, proj = scr.app.provider, scr.project
         model = prov.model_for(proj) if prov else (proj.data.get("model") or "?")
-        window = prov.window_for(model) if prov else context.DEFAULT_WINDOW
-        known = bool(prov and model in prov.windows)
+        policy = prov.limits_for(proj) if prov else limits.Limits(limits.saved(proj.data))
+        window = policy.total
+        known = policy.reported or "total" in policy.values
         think = proj.data.get("thinking") or "auto"
         if prov and prov.think_rejected:
             think += " [red](rejected by server)[/red]"
@@ -222,17 +224,17 @@ class SidePanel(Vertical):
             f"{'' if known else ' [dim](default)[/dim]'}   [dim]think[/dim] {think}")
 
         d = proj.data
-        cpt = context.chars_per_token(d)
+        cpt = policy.cpt
         used = d.get("context_tokens") or 0
         est = context.estimate_tokens(proj.wire, cpt) + (
             int(prov.overhead_chars(proj) / cpt) if prov else 0)
-        cap = int(window * context.TRIM_AT)
+        cap = int(policy.prompt * policy.trim_at / 100)
         pct = 100 * used / window if window else 0
         turns = len(context.turn_starts(proj.wire))
         tr = d.get("trimmed") or {}
         lines = [bar("ctx", pct),
                  f"[dim]last call[/dim] {k(used)}  [dim]est. now[/dim] ~{k(est)}",
-                 f"[dim]trim at[/dim] {k(cap)}  [dim]keeps[/dim] {context.KEEP_TURNS} turns",
+                 f"[dim]trim at[/dim] {k(cap)}  [dim]keeps[/dim] {policy.keep_turns} turns",
                  f"[dim]in context[/dim] {turns} turns, {len(proj.wire)} msgs"]
         if tr.get("count"):
             ds = tr.get("dates") or []

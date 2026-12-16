@@ -17,7 +17,7 @@ from textual.widgets import Button, Label, Static, TextArea
 
 import diffstore
 
-MAX_EDIT_BYTES = 5_000_000
+MAX_EDIT_BYTES = diffstore.MAX_WRITE_BYTES
 _LANGUAGES = {
     ".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
     ".tsx": "javascript", ".sh": "bash", ".bash": "bash", ".md": "markdown",
@@ -32,9 +32,7 @@ def language_for(path: Path) -> str | None:
 
 
 def read_text(path: Path) -> str:
-    data = path.read_bytes()
-    if len(data) > MAX_EDIT_BYTES:
-        raise ValueError(f"file too large to edit ({len(data):,} bytes)")
+    data = diffstore.read_bounded(path, MAX_EDIT_BYTES)
     if b"\0" in data:
         raise ValueError("file looks binary")
     return data.decode("utf-8")
@@ -88,10 +86,11 @@ class FileAction(ModalScreen):
             label = str(self.path)
         with Vertical(id="file-action-box"):
             yield Label(label, classes="modal-title")
-            yield Button("Edit", id="file-edit", variant="primary")
-            yield Button("Diff", id="file-diff")
-            yield Button("Cancel", id="file-cancel")
-            yield Button("Delete", id="file-delete", variant="error")
+            with Horizontal(id="file-actions"):
+                yield Button("Edit", id="file-edit", variant="primary")
+                yield Button("Diff", id="file-diff")
+                yield Button("Cancel", id="file-cancel")
+                yield Button("Delete", id="file-delete", variant="error")
 
     def on_mount(self) -> None:
         self.query_one("#file-edit", Button).focus()
@@ -104,6 +103,71 @@ class FileAction(ModalScreen):
         self.dismiss(None)
 
 
+class FileConflict(ModalScreen):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    FileConflict { align: center middle; }
+    FileConflict > Vertical { width: 94%; height: auto; max-height: 95%;
+        padding: 1; background: $surface; border: round $warning; }
+    FileConflict Horizontal { height: auto; }
+    FileConflict #compare-files { height: 60vh; }
+    FileConflict TextArea { width: 1fr; }
+    FileConflict Button { min-width: 10; height: 1; border: none !important; margin-right: 1; }
+    """
+
+    def __init__(self, path, local, disk):
+        super().__init__()
+        self.path, self.local, self.disk = path, local, disk
+
+    def compose(self):
+        with Vertical():
+            yield Static(f"{self.path} changed on disk. Reload discards your edits. "
+                         "Overwrite replaces the disk version.", markup=False)
+            yield Static("Your buffer (left)     •     Disk (right)" if self.disk is not None
+                         else "File deleted on disk. Overwrite will recreate it.")
+            with Horizontal(id="compare-files"):
+                yield TextArea(self.local, read_only=True)
+                yield TextArea(self.disk or "", read_only=True)
+            with Horizontal():
+                yield Button("Compare", id="compare")
+                yield Button("Reload", id="reload", disabled=self.disk is None)
+                yield Button("Overwrite", id="overwrite", variant="error")
+                yield Button("Cancel", id="cancel")
+
+    def on_mount(self):
+        self.query_one("#compare-files").display = False
+        self.query_one("#cancel").focus()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "compare":
+            self.query_one("#compare-files").display = True
+        else:
+            self.dismiss(event.button.id)
+
+    def action_cancel(self):
+        self.dismiss("cancel")
+
+
+def _resolve_conflict(screen, path, area, reload, retry):
+    try:
+        disk = read_text(path)
+    except FileNotFoundError:
+        disk = None
+    except (OSError, ValueError) as exc:
+        screen.notify(f"Cannot review changed file: {exc}", severity="error")
+        return
+    reviewed = diffstore.digest(disk.encode()) if disk is not None else None
+
+    def chosen(action):
+        if action == "reload":
+            reload(disk)
+            area.text = disk
+        elif action == "overwrite":
+            retry(reviewed)
+
+    screen.app.push_screen(FileConflict(path, area.text, disk), chosen)
+
+
 class EditorScreen(Screen):
     BINDINGS = [Binding("ctrl+s", "save", "Save", priority=True),
                 Binding("escape", "exit", "Exit", priority=True)]
@@ -112,6 +176,7 @@ class EditorScreen(Screen):
         super().__init__()
         self.path = path
         self.workspace = workspace
+        diffstore._require_inside(workspace, path)
         self.saved_text = read_text(path)
 
     @property
@@ -146,10 +211,18 @@ class EditorScreen(Screen):
             self.action_exit()
 
     def action_save(self) -> None:
-        text = self.query_one("#editor-text", TextArea).text
+        self._save(diffstore.digest(self.saved_text.encode()))
+
+    def _save(self, expected):
+        area = self.query_one("#editor-text", TextArea)
+        text = area.text
         try:
-            diffstore.save_with_backup(self.workspace, self.path, text.encode("utf-8"))
-        except OSError as exc:
+            diffstore.save_with_backup(self.workspace, self.path, text.encode(), expected=expected)
+        except diffstore.Conflict:
+            _resolve_conflict(self, self.path, area,
+                              lambda disk: setattr(self, "saved_text", disk), self._save)
+            return
+        except (OSError, ValueError) as exc:
             self.notify(f"Save failed: {exc}", severity="error", timeout=8)
             return
         self.saved_text = text
@@ -177,8 +250,8 @@ class DiffScreen(Screen):
         self.path = path
         self.workspace = workspace
         self.previous_path = diffstore.diff_path(workspace, path)
-        self.saved_previous = (read_text(self.previous_path)
-                               if self.previous_path.is_file() else "")
+        self.has_previous = self.previous_path.exists()
+        self.saved_previous = read_text(self.previous_path) if self.has_previous else ""
         self.saved_current = read_text(path)
         self._last_scroll = {"left": (0, 0), "right": (0, 0)}
 
@@ -196,7 +269,8 @@ class DiffScreen(Screen):
                     yield Button("Save", id="diff-save-right", variant="success")
                     yield Button("Exit", id="diff-exit")
                 yield _diff_editor(self.saved_current, self.path, "diff-right", "#1f4d2e")
-        yield Button("REVERT — switch files", id="diff-revert", variant="error")
+        with Horizontal(id="diff-actions"):
+            yield Button("Revert — switch files", id="diff-revert", variant="error")
 
     def on_mount(self) -> None:
         self.query_one("#diff-right", TextArea).focus()
@@ -246,30 +320,61 @@ class DiffScreen(Screen):
             dirty = self._dirty(side)
             button.variant = "warning" if dirty else "success"
             button.label = "Save •" if dirty else "Save"
-        previous = self.query_one("#diff-left", TextArea).text
-        self.query_one("#diff-revert", Button).disabled = not previous
+        self.query_one("#diff-revert", Button).disabled = not self.has_previous
 
     @on(TextArea.Changed)
     def _changed(self, event: TextArea.Changed) -> None:
         self._refresh_saves()
         self._refresh_diff_highlighting()
 
-    def _save(self, side: str) -> None:
+    def _versions(self):
+        return {"left": diffstore.digest(self.saved_previous.encode()) if self.has_previous else None,
+                "right": diffstore.digest(self.saved_current.encode())}
+
+    def _conflict(self, versions, retry):
+        for side, path in (("right", self.path), ("left", self.previous_path)):
+            if side not in versions or diffstore.version(path) == versions[side]:
+                continue
+
+            def reload(text):
+                if side == "left":
+                    self.has_previous = True
+                    self.saved_previous = text
+                else:
+                    self.saved_current = text
+
+            area = self.query_one(f"#diff-{side}", TextArea)
+            _resolve_conflict(self, path, area, reload,
+                              lambda reviewed: retry({**versions, side: reviewed}))
+            return
+        self.notify("Files changed during save. Please retry.", severity="warning")
+
+    def _save(self, side: str, versions=None) -> None:
         text = self.query_one(f"#diff-{side}", TextArea).text
         target = self.previous_path if side == "left" else self.path
+        versions = versions or self._versions()
         try:
             if side == "left":
-                diffstore.atomic_write(target, text.encode("utf-8"))
+                diffstore.save_with_backup(self.workspace, target, text.encode(),
+                                           expected=versions["left"])
+                self.has_previous = True
             else:
-                diffstore.save_with_backup(self.workspace, target, text.encode("utf-8"))
+                diffstore.save_with_backup(self.workspace, target, text.encode(),
+                                           expected=versions["right"], prior=versions["left"])
                 # Saving current refreshes .diff from the pre-save current file.
                 # Refresh the left editor only if it has no unsaved edits.
                 if self.previous_path.is_file():
+                    self.has_previous = True
                     left_dirty = self._dirty("left")
                     self.saved_previous = read_text(self.previous_path)
                     if not left_dirty:
                         self.query_one("#diff-left", TextArea).text = self.saved_previous
-        except OSError as exc:
+        except diffstore.Conflict:
+            if side == "left":
+                versions = {"left": versions["left"]}
+            self._conflict(versions, lambda v: self._save(side, v))
+            return
+        except (OSError, ValueError) as exc:
             self.notify(f"Save failed: {exc}", severity="error", timeout=8)
             return
         if side == "left":
@@ -291,15 +396,20 @@ class DiffScreen(Screen):
             if self._dirty("right"):
                 self._save("right")
 
-    def _revert(self) -> None:
+    def _revert(self, versions=None) -> None:
+        versions = versions or self._versions()
         previous = self.query_one("#diff-left", TextArea).text
-        if not previous:
+        if not self.has_previous:
             self.notify("No previous version to revert to", severity="warning")
             return
         current = self.query_one("#diff-right", TextArea).text
         try:
-            diffstore.switch_versions(self.workspace, self.path, previous, current)
-        except OSError as exc:
+            diffstore.switch_versions(self.workspace, self.path, previous, current,
+                                      expected=versions["right"], prior=versions["left"])
+        except diffstore.Conflict:
+            self._conflict(versions, self._revert)
+            return
+        except (OSError, ValueError) as exc:
             self.notify(f"Revert failed: {exc}", severity="error", timeout=8)
             return
         self.saved_previous, self.saved_current = current, previous

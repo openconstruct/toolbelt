@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ PROJECTS_DIR = DATA / "projects"
 TRASH_DIR = DATA / "trash"
 TOKEN_LOG = DATA / "token_usage.csv"
 APP_LOG = DATA / "toolbelt.log"
+LOG_LIMIT = 2 * 1024 * 1024
+LOG_BACKUPS = 3
 
 DEFAULTS = {"ip": "127.0.0.1:8080", "endpoint": "/v1", "key": ""}
 
@@ -48,11 +51,19 @@ def base_url(cfg: dict | None = None) -> str:
 
 
 def log(line: str) -> None:
-    """Append-only breadcrumb. Never raises."""
+    """Bounded diagnostic history. Never raises."""
     try:
         import time
         DATA.mkdir(parents=True, exist_ok=True)
-        with APP_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n")
+        msg = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n".encode("utf-8", "replace")
+        with (DATA / ".diagnostics.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if APP_LOG.exists() and APP_LOG.stat().st_size + len(msg) > LOG_LIMIT:
+                for i in reversed(range(LOG_BACKUPS)):
+                    source = APP_LOG if not i else APP_LOG.with_suffix(f".log.{i}")
+                    if source.is_file():
+                        source.replace(APP_LOG.with_suffix(f".log.{i + 1}"))
+            with APP_LOG.open("ab") as fh:
+                fh.write(msg[:LOG_LIMIT])
     except Exception:
         pass

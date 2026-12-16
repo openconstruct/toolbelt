@@ -13,17 +13,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import glob as _globmod
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
+import secrets
 import selectors
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -34,8 +39,10 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import config
+import context as prompt_context
 import diffstore
 import logmem
+import logfiles
 import sandbox
 
 READ_DEFAULT_LIMIT = 2000
@@ -43,7 +50,7 @@ READ_LINE_CHARS = 2000
 READ_MAX_CHARS = 40_000
 MAX_TEXT_FILE_BYTES = 200_000_000
 MAX_PDF_BYTES = 25_000_000
-MAX_WRITE_BYTES = 5_000_000
+MAX_WRITE_BYTES = diffstore.MAX_WRITE_BYTES
 SHELL_TIMEOUT_S = 120.0
 SHELL_MAX_TIMEOUT_S = 600.0
 SHELL_MAX_OUTPUT = 80_000
@@ -64,6 +71,8 @@ class ToolContext:
     page_chars: int = READ_MAX_CHARS
     read_files: dict = field(default_factory=dict)   # path -> sha256 at last read/write
     project_root: Path | None = None
+    tree_changed: bool = False
+    backup_changed: bool = False
 
 
 # --- paths ----------------------------------------------------------------------
@@ -127,7 +136,10 @@ def _resolve(ctx: ToolContext, path: str, *, for_write: bool = False) -> Path:
     if not path:
         raise ValueError("path is required")
     p = Path(str(path)).expanduser()
-    p = (p if p.is_absolute() else ctx.workspace / p).resolve()
+    raw_path = p if p.is_absolute() else ctx.workspace / p
+    p = raw_path.resolve()
+    if for_write and raw_path.absolute().is_relative_to(ctx.workspace.resolve() / diffstore.DIFF_DIR):
+        diffstore._require_inside(ctx.workspace, raw_path)
     if not sandbox.is_within(p, _allowed_roots(ctx)):
         raise ToolDenied(f"{p} is outside the project directory and is off limits.")
     if not for_write and _is_protected(ctx, p):
@@ -141,21 +153,27 @@ def _filter_protected_lines(ctx: ToolContext, lines: list[str]) -> list[str]:
     """Drop Grep result lines whose file is protected. A line is either a bare
     path or "path\0rest" (--null), which comes back as "path:rest" for a match
     and "path-rest" for a context line."""
-    protected = [str(r) for r in _protected_roots(ctx)]
-    allowed = [str(r) for r in _allowed_roots(ctx)]
+    protected = _protected_roots(ctx)
+    allowed = _allowed_roots(ctx)
+    backup = ctx.workspace.resolve() / diffstore.DIFF_DIR
     out = []
+    # Both engines group matches by file. Reuse the last check only within
+    # this result set, without retaining a list of every path searched.
+    last_path, visible = None, False
     for line in lines:
         path, nul, rest = line.partition("\0")
-        try:
-            candidate = Path(path).resolve()
-        except (OSError, RuntimeError):
-            continue
-        if _is_env_file(candidate) or diffstore.is_diff_path(ctx.workspace, candidate):
-            continue
-        in_project = any(path == r or path.startswith(r + os.sep) for r in allowed)
-        if not in_project:
-            continue
-        if any(path == r or path.startswith(r + os.sep) for r in protected):
+        if path != last_path:
+            last_path, visible = path, False
+            if not os.path.isabs(path):
+                continue  # context group separator
+            try:
+                candidate = Path(path).resolve()
+            except (OSError, RuntimeError):
+                continue
+            visible = (not _is_env_file(candidate) and not candidate.is_relative_to(backup)
+                       and sandbox.is_within(candidate, allowed)
+                       and not sandbox.is_within(candidate, protected))
+        if not visible:
             continue
         if nul:
             numbered = re.match(r"\d+([:-])", rest)
@@ -164,33 +182,45 @@ def _filter_protected_lines(ctx: ToolContext, lines: list[str]) -> list[str]:
     return out
 
 
-def _env_files(roots: list[Path]) -> list[Path]:
-    """Every .env file at any depth under `roots`. A symlink is followed, so the
-    mask lands on the file holding the secrets."""
+def _scan_roots(ctx, snapshot=None):
+    """One traversal for environment masks and optional pre-command copies."""
+    roots = _allowed_roots(ctx)
+    workspace = ctx.workspace.resolve()
     found = []
+
+    def scan_error(exc):
+        if snapshot and snapshot.staging:
+            snapshot.error = str(exc)
+            snapshot.close()
+
     for root in roots:
-        if any(o != root and sandbox.is_within(root, [o]) for o in roots):
-            continue        # walked as part of the outer root
-        for base, dirs, files in os.walk(root):
+        if any(root != other and root.is_relative_to(other) for other in roots):
+            continue
+        for base, _, files in os.walk(root, onerror=scan_error):
+            folder = Path(base)
+            # Even directories excluded from backup must be scanned for .env.
+            if snapshot and snapshot.staging and folder.is_relative_to(workspace):
+                rel = folder.relative_to(workspace)
+                if _SNAPSHOT_SKIP_DIRS.isdisjoint(rel.parts):
+                    for name in files:
+                        try:
+                            snapshot.add(folder / name, rel / name)
+                        except OSError as exc:
+                            snapshot.error = str(exc)
+                            snapshot.close()
+                            break
             for name in files:
-                p = Path(base) / name
-                if _is_env_file(p):
-                    found.append(p.resolve())
+                if name.lower().startswith(".env") and _is_env_file(folder / name):
+                    found.append((folder / name).resolve())
     return found
 
 
-def _mask_paths(ctx: ToolContext) -> list[Path]:
-    paths = _protected_roots(ctx) + _env_files(_allowed_roots(ctx))
-    # Never mask the workspace itself or an ancestor of it.
-    out = []
-    for p in paths:
-        if any(Path(r).resolve() == p.resolve() or p.resolve() in Path(r).resolve().parents
-               for r in ctx.write_roots):
-            if p.resolve() != config.CONFIG_PATH.resolve():
-                continue
-        if p not in out:
-            out.append(p)
-    return out
+def _mask_paths(ctx: ToolContext, env=None) -> list[Path]:
+    paths = _protected_roots(ctx) + (_scan_roots(ctx) if env is None else env)
+    roots = [Path(r).resolve() for r in ctx.write_roots]
+    config_path = config.CONFIG_PATH.resolve()
+    return list(dict.fromkeys(p for p in paths if p == config_path or
+                              not any(r.is_relative_to(p) for r in roots)))
 
 
 def _enforce_write(ctx: ToolContext, p: Path) -> None:
@@ -292,12 +322,15 @@ def fs_write(ctx, path: str, content: str) -> str:
     p = _resolve(ctx, path, for_write=True)
     _enforce_write(ctx, p)
     b = str(content).encode("utf-8")
-    if len(b) > MAX_WRITE_BYTES:
-        raise ValueError(f"content too large ({len(b)} bytes)")
+    diffstore.check_size(len(b))
     existed = p.exists()
     if existed:
-        _check_fresh(ctx, p, p.read_bytes())
-    diffstore.save_with_backup(ctx.workspace, p, b)
+        _check_fresh(ctx, p, diffstore.read_bounded(p))
+    diffstore.save_with_backup(ctx.workspace, p, b, expected=ctx.read_files.get(str(p)) if existed else None)
+    if existed:
+        ctx.backup_changed = True
+    else:
+        ctx.tree_changed = True
     _mark_read(ctx, p, _digest(b))
     return f"{'Overwrote' if existed else 'Created'} {p} ({len(b):,} bytes)"
 
@@ -307,13 +340,13 @@ def fs_append(ctx, path: str, content: str) -> str:
     _enforce_write(ctx, p)
     if not p.is_file():
         raise FileNotFoundError(f"{p} does not exist; create it with Write")
-    old = p.read_bytes()
-    _check_fresh(ctx, p, old)
     b = str(content).encode("utf-8")
+    diffstore.check_size(diffstore.regular_size(p) + len(b))
+    old = diffstore.read_bounded(p, MAX_WRITE_BYTES - len(b))
+    _check_fresh(ctx, p, old)
     data = old + b
-    if len(data) > MAX_WRITE_BYTES:
-        raise ValueError(f"file would be too large ({len(data)} bytes)")
-    diffstore.save_with_backup(ctx.workspace, p, data)
+    diffstore.save_with_backup(ctx.workspace, p, data, expected=ctx.read_files[str(p)])
+    ctx.backup_changed = True
     _mark_read(ctx, p, _digest(data))
     lines = data.count(b"\n") + (not data.endswith(b"\n"))
     return f"Appended {len(b):,} bytes to {p} (now {lines:,} lines)"
@@ -324,7 +357,7 @@ def fs_edit(ctx, path: str, old: str, new: str, replace_all: bool = False) -> st
     _enforce_write(ctx, p)
     if not p.is_file():
         raise FileNotFoundError(str(p))
-    data = p.read_bytes()
+    data = diffstore.read_bounded(p)
     _check_fresh(ctx, p, data)
     if not old:
         raise ValueError("old must not be empty")
@@ -338,9 +371,12 @@ def fs_edit(ctx, path: str, old: str, new: str, replace_all: bool = False) -> st
         raise ValueError("old string not found (whitespace must match exactly)" + hint)
     if n > 1 and not replace_all:
         raise ValueError(f"old string appears {n} times; pass replace_all or add context")
+    delta = len(new.encode()) - len(old.encode())
+    diffstore.check_size(len(data) + n * delta)
     out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
     encoded = out.encode("utf-8")
-    diffstore.save_with_backup(ctx.workspace, p, encoded)
+    diffstore.save_with_backup(ctx.workspace, p, encoded, expected=ctx.read_files[str(p)])
+    ctx.backup_changed = True
     _mark_read(ctx, p, _digest(encoded))
     return f"Edited {p} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
@@ -406,63 +442,100 @@ def fs_glob(ctx, pattern: str, path: str | None = None, max_results: int = 200) 
     return "\n".join(hits) or "(no matches)"
 
 
+def _grep_target(ctx, path, glob):
+    target = _resolve(ctx, path or ".")
+    if not target.exists() and path and _globmod.has_magic(path):
+        if glob:
+            raise ValueError("Use a directory in path and one wildcard filter in glob.")
+        # Some models put the filter in path. Resolve the fixed prefix separately.
+        parts = Path(path).parts
+        at = next(i for i, part in enumerate(parts) if _globmod.has_magic(part))
+        target = _resolve(ctx, str(Path(*parts[:at])))
+        glob = "/".join(parts[at:])
+    if not target.is_dir() and not target.is_file():
+        raise ValueError(f"Search path is not a file or directory: {target}. Check it with Glob.")
+    return str(target), glob
+
+
 def fs_grep(ctx, pattern: str, path: str | None = None, glob: str | None = None, *,
             output_mode: str = "content", ignore_case: bool = False,
             line_numbers: bool = True, after=None, before=None, context=None,
-            multiline: bool = False, type: str | None = None,
-            head_limit: int = 250, offset: int = 0) -> str:
-    target = str(_resolve(ctx, path) if path else ctx.workspace)
+            multiline: bool = False, type: str | None = None, literal: bool = False,
+            no_ignore: bool = False, head_limit: int = 250, offset: int = 0) -> str:
+    target, glob = _grep_target(ctx, path, glob)
     if output_mode not in ("content", "files_with_matches", "count"):
         raise ValueError("output_mode must be content, files_with_matches or count")
-    if _have("rg"):
-        argv = ["rg", "--no-heading", "--color", "never", "--hidden", "-g", "!.git",
-                "-g", "!.diff", "--with-filename", "--no-messages"]
-        if output_mode == "files_with_matches":
-            argv.append("-l")
-        elif output_mode == "count":
-            argv.append("-c")
-        else:
-            if line_numbers:
-                argv.append("--line-number")
-            for flag, val in (("-A", after), ("-B", before), ("-C", context)):
-                if val:
-                    argv += [flag, str(int(val))]
-        if ignore_case:
-            argv.append("-i")
-        if multiline:
+    rg = _have("rg")
+    if rg:
+        argv = ["rg", "--no-config", "--no-heading", "--color", "never", "--hidden",
+                "--with-filename", "--engine", "auto", "--sort", "path"]
+        if no_ignore:
+            argv.append("--no-ignore")
+        if multiline or "\n" in pattern:
             argv += ["-U", "--multiline-dotall"]
         if type:
             argv += ["--type", type]
         if glob:
             argv += ["--glob", glob]
-        if output_mode != "files_with_matches":
-            argv.append("--null")
-        argv += ["--", pattern, target]
+        argv += ["-g", "!.git", "-g", "!.diff"]
     else:
+        if multiline or "\n" in pattern or type or (glob and "/" in glob):
+            raise ValueError("Multiline, type and directory globs require ripgrep. "
+                             "Use a directory path and a filename glob with GNU grep.")
         argv = ["grep", "-r", "-H", "-I", "--exclude-dir=.git", "--exclude-dir=.diff"]
-        argv.append({"files_with_matches": "-l", "count": "-c"}.get(output_mode, "-n"))
-        if ignore_case:
-            argv.append("-i")
         if glob:
             argv.append(f"--include={glob}")
-        if output_mode == "content":
-            for flag, val in (("-A", after), ("-B", before), ("-C", context)):
-                if val:
-                    argv += [flag, str(int(val))]
-        if output_mode != "files_with_matches":
-            argv.append("-Z")
-        argv += ["-E", "-e", pattern, target]
+        if not literal:
+            argv.append("-E")
+    if literal:
+        argv.append("-F")
+    if ignore_case:
+        argv.append("-i")
+    if output_mode == "files_with_matches":
+        argv.append("-l")
+    elif output_mode == "count":
+        argv.append("-c")
+    else:
+        if line_numbers:
+            argv.append("-n")
+        for flag, val in (("-C", context), ("-A", after), ("-B", before)):
+            if val is not None:
+                argv += [flag, str(int(val))]
+    argv += ["--null" if rg else "-Z", "-e", pattern, "--", target]
     res = run_process(argv, timeout_s=30, max_output=4_000_000)
-    if res["timed_out"] or (res["exit_code"] not in (0, 1) and not res["truncated"]):
-        raise RuntimeError(res["stderr"].strip() or "search did not complete")
-    lines = _filter_protected_lines(ctx, res["stdout"].splitlines())
+    if res["timed_out"]:
+        raise RuntimeError("Search timed out after 30s. Narrow path or glob.")
+    if res["exit_code"] not in (0, 1):
+        message = res["stderr"].strip()[:1200] or "search did not complete"
+        if not literal and ("regex" in message.lower() or "unmatched" in message.lower()):
+            message += " For exact source text use literal=true."
+        raise RuntimeError(message)
+    # Do not treat vertical tabs or other Unicode line separators as record boundaries.
+    sep = "\0" if output_mode == "files_with_matches" else "\n"
+    records = res["stdout"].split(sep)
+    if res["truncated"]:
+        records.pop()  # last record may be partial
+    lines = _filter_protected_lines(ctx, [line for line in records if line])
     if output_mode == "count":
         lines = [ln for ln in lines if not ln.endswith(":0")]
-    total, off = len(lines), int(offset or 0)
-    lines = lines[off:][:int(head_limit)]
-    text = "\n".join(lines) or "(no matches)"
-    if total > len(lines) + off:
-        text += f"\n[{total - off - len(lines)} more lines; raise head_limit or use offset]"
+    if not rg and output_mode != "content":
+        lines.sort()
+    total = len(lines)
+    page = lines[offset:offset + head_limit]
+    if page:
+        text = "\n".join(page)
+        if offset + len(page) < total:
+            text += f"\n[more results; continue with offset={offset + len(page)}]"
+    elif res["truncated"]:
+        text = "[No complete matches on this page.]"
+    elif offset and total:
+        text = f"[offset {offset} is past the {total} available lines. Start at offset=0.]"
+    else:
+        text = "(no matches)"
+        if rg and not no_ignore and Path(target).is_dir():
+            text += " [Ignore rules apply. Use no_ignore=true to include ignored files.]"
+    if res["truncated"]:
+        text += "\n[Incomplete search: output exceeded 4 MB. Narrow path, glob or pattern.]"
     return text
 
 
@@ -572,61 +645,194 @@ def _file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _snapshot_roots():
+    return (config.DATA / ".snapshots", Path(tempfile.gettempdir()) / f"toolbelt-snapshots-{os.getuid()}")
+
+
+@contextlib.contextmanager
+def _snapshot_root(root):
+    """Serialize creation and cleanup in a private staging directory."""
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError(f"Snapshot directory must be private: {root}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def cleanup_snapshots():
+    """Only remove Toolbelt staging directories whose owner lock is gone."""
+    for root in _snapshot_roots():
+        try:
+            with _snapshot_root(root) as parent:
+                for name in os.listdir(parent):
+                    if not re.fullmatch(r"bash-[0-9a-f]{32}", name):
+                        continue
+                    try:
+                        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            shutil.rmtree(root / name)
+                        finally:
+                            os.close(fd)
+                    except (BlockingIOError, FileNotFoundError, NotADirectoryError):
+                        continue
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            config.log(f"Snapshot cleanup skipped: {exc}")
+
+
+def _new_staging(ctx):
+    visible = _allowed_roots(ctx)
+    for root in _snapshot_roots():
+        if sandbox.is_within(root.resolve(), visible):
+            continue
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _snapshot_root(root) as parent:
+            name = f"bash-{secrets.token_hex(16)}"
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+            fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return root / name, fd
+            except BaseException:
+                os.close(fd)
+                raise
+    raise OSError("No private staging directory outside the workspace")
+
+
+def _copy_snapshot(source, target, size):
+    """FICLONE creates independent inodes sharing extents until a write."""
+    try:
+        fcntl.ioctl(target.fileno(), getattr(fcntl, "FICLONE", 0x40049409), source.fileno())
+        return True
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL,
+                             errno.ENOSYS, errno.EPERM):
+            raise
+    remaining = size
+    while remaining:
+        chunk = source.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise OSError("File shortened while snapshotting")
+        target.write(chunk)
+        remaining -= len(chunk)
+    return False
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass
+class _Snapshot:
+    staging: Path | None
+    lock: int | None
+    entries: dict = field(default_factory=dict)
+    env: list = field(default_factory=list)
+    started: int = field(default_factory=time.time_ns)
+    total: int = 0
+    skipped: int = 0
+    clones: int = 0
+    error: str = ""
+
+    def add(self, path, rel):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return
+        if info.st_size > _SNAPSHOT_MAX_FILE:
+            self.skipped += 1
+            return
+        self.total += info.st_size
+        if self.total > _SNAPSHOT_MAX_TOTAL:
+            raise OSError("workspace size limit exceeded")
+        dest = self.staging / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            if _identity(info) != _identity(os.fstat(source.fileno())):
+                raise OSError(f"File changed before snapshot: {rel}")
+            with dest.open("xb") as target:
+                self.clones += _copy_snapshot(source, target, info.st_size)
+            if _identity(info) != _identity(os.fstat(source.fileno())):
+                raise OSError(f"File changed during snapshot: {rel}")
+        self.entries[rel] = info
+
+    def close(self):
+        if self.staging is not None:
+            try:
+                shutil.rmtree(self.staging, ignore_errors=True)
+            finally:
+                os.close(self.lock)
+                self.staging = self.lock = None
+                self.entries.clear()
+
+
 def _snapshot_workspace(ctx):
-    """Copy workspace files aside so Bash changes can land in .diff/."""
-    staging = Path(tempfile.mkdtemp(prefix="toolbelt-diff-"))
-    hashes = {}
-    total = 0
     try:
-        for root, dirs, files in os.walk(ctx.workspace):
-            dirs[:] = [d for d in dirs if d not in _SNAPSHOT_SKIP_DIRS
-                       and not (Path(root) / d).is_symlink()]
-            for name in files:
-                path = Path(root) / name
-                if path.is_symlink() or not path.is_file():
-                    continue
-                size = path.stat().st_size
-                if size > _SNAPSHOT_MAX_FILE:
-                    continue
-                total += size
-                if total > _SNAPSHOT_MAX_TOTAL:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    return None
-                rel = path.relative_to(ctx.workspace)
-                dest = staging / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, dest)
-                hashes[rel] = _file_hash(path)
-        return staging, hashes
-    except OSError:
-        shutil.rmtree(staging, ignore_errors=True)
-        return None
+        snapshot = _Snapshot(*_new_staging(ctx))
+    except OSError as exc:
+        snapshot = _Snapshot(None, None, error=str(exc))
+    try:
+        snapshot.env = _scan_roots(ctx, snapshot)
+        return snapshot
+    except BaseException:
+        snapshot.close()
+        raise
 
 
-def _capture_bash_changes(ctx, snapshot) -> None:
-    if not snapshot:
-        return
-    staging, hashes = snapshot
+def _changed(workspace, current, original, before, started):
     try:
-        for rel, old_hash in hashes.items():
+        after = current.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(after.st_mode) or before.st_size != after.st_size:
+        return True
+    # Changes with a restored mtime still advance ctime. Compare recent or
+    # coarse timestamps byte-for-byte in case both writes share one tick.
+    if (_identity(before) == _identity(after) and before.st_ctime_ns < started - 2_000_000_000
+            and before.st_ctime_ns % 1_000_000):
+        return False
+    diffstore._require_inside(workspace, current)
+    with original.open("rb") as old, current.open("rb") as new:
+        while True:
+            chunk = old.read(1024 * 1024)
+            if chunk != new.read(1024 * 1024):
+                return True
+            if not chunk:
+                return False
+
+
+def _capture_bash_changes(ctx, snapshot) -> list[str]:
+    if not snapshot or snapshot.error:
+        reason = snapshot.error if snapshot else "snapshot error"
+        return [f"[warning: Bash backup unavailable ({reason})]"]
+    warnings = []
+    if snapshot.skipped:
+        warnings.append(f"[warning: Bash backup skipped {snapshot.skipped} oversized file(s)]")
+    try:
+        for rel, before in snapshot.entries.items():
             current = ctx.workspace / rel
             try:
-                changed = not current.is_file() or _file_hash(current) != old_hash
-            except OSError:
-                changed = True
-            if changed:
-                dest = ctx.workspace / diffstore.DIFF_DIR / rel
-                diffstore.atomic_write(dest, (staging / rel).read_bytes())
-    except OSError:
-        pass
+                source = snapshot.staging / rel
+                if _changed(ctx.workspace, current, source, before, snapshot.started):
+                    dest = diffstore.diff_path(ctx.workspace, current)
+                    diffstore.atomic_write(dest, source, before.st_mode & 0o777)
+            except OSError as exc:
+                if len(warnings) < 5:
+                    warnings.append(f"[warning: Bash backup failed for {rel}: {exc}]")
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        snapshot.close()
+    return warnings
 
 
 _READ_ONLY_COMMANDS = {
-    "cat", "date", "df", "du", "echo", "file", "grep", "head", "hostname",
-    "id", "ls", "more", "less", "printenv", "printf", "pwd", "rg", "stat", "tail",
-    "tree", "type", "uname", "wc", "which", "whoami",
+    "cat", "df", "du", "echo", "file", "grep", "head", "hostname",
+    "id", "ls", "printenv", "printf", "pwd", "rg", "stat", "tail",
+    "type", "uname", "wc", "which", "whoami",
 }
 _READ_ONLY_GIT = {"branch", "diff", "log", "ls-files", "rev-parse", "show", "status"}
 
@@ -634,7 +840,7 @@ _READ_ONLY_GIT = {"branch", "diff", "log", "ls-files", "rev-parse", "show", "sta
 def _bash_may_mutate(command: str) -> bool:
     """Conservative: snapshot unless every segment is clearly read-only."""
     command = str(command)
-    if "$(" in command or "`" in command or ">" in command:
+    if "&" in command.replace("&&", "") or any(c in command for c in ("$(", "`", ">")):
         return True
     for segment in re.split(r"&&|\|\||[;|\n]", command):
         segment = segment.strip().strip("()")
@@ -648,22 +854,16 @@ def _bash_may_mutate(command: str) -> bool:
             words.pop(0)
         if not words:
             continue
-        cmd = Path(words[0]).name
+        cmd = words[0]
         args = words[1:]
-        if cmd == "find":
-            if any(a in args for a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint")):
-                return True
-            continue
         if cmd == "git":
             sub = next((a for a in args if not a.startswith("-")), None)
-            if sub not in _READ_ONLY_GIT:
+            if sub not in _READ_ONLY_GIT or any(a.startswith("--output") for a in args):
                 return True
             if sub == "branch" and any(not a.startswith("-") for a in args[args.index(sub) + 1:]):
                 return True
             continue
-        if cmd == "sed":
-            if "-n" in args and not any(a.startswith("-i") for a in args):
-                continue
+        if cmd == "rg" and any(a.startswith("--pre") for a in args):
             return True
         if cmd not in _READ_ONLY_COMMANDS:
             return True
@@ -676,19 +876,24 @@ def bash(ctx, command: str, timeout_s=None, cancel=None) -> str:
     t = min(float(timeout_s or SHELL_TIMEOUT_S), SHELL_MAX_TIMEOUT_S)
     if not ctx.write_roots:
         raise ToolDenied("no writable workspace is configured for this project; Bash is off.")
+    snapshot_needed = _bash_may_mutate(command)
+    snapshot = _snapshot_workspace(ctx) if snapshot_needed else None
+    started = False
     try:
+        mask = _mask_paths(ctx, snapshot.env if snapshot else None)
         argv = sandbox.bwrap_argv(["bash", "-c", str(command)], ctx.write_roots, ctx.workspace,
-                                  network=True, mask=_mask_paths(ctx),
-                                  visible_roots=_allowed_roots(ctx))
+                                  network=True, mask=mask, visible_roots=_allowed_roots(ctx))
+        _log_withheld_env()
+        started = True
+        if snapshot_needed:
+            ctx.tree_changed = True
+        r = run_process(argv, timeout_s=t, cwd=str(ctx.workspace), cancel=cancel)
     except sandbox.SandboxUnavailable as exc:
         raise ToolDenied(str(exc))
-    _log_withheld_env()
-    snapshot = _snapshot_workspace(ctx) if _bash_may_mutate(command) else None
-    try:
-        r = run_process(argv, timeout_s=t, cwd=str(ctx.workspace), cancel=cancel)
     finally:
-        _capture_bash_changes(ctx, snapshot)
-    bits = []
+        if not started and snapshot:
+            snapshot.close()
+        bits = _capture_bash_changes(ctx, snapshot) if started and snapshot_needed else []
     if r["stdout"]:
         bits.append(r["stdout"].rstrip())
     if r["stderr"]:
@@ -923,31 +1128,15 @@ def log_dates(ctx) -> str:
 def log_read(ctx, ref: str, start: int = 0) -> str:
     """A search hit in full ('2026-12-04#3'), or a whole day ('2026-12-04'), paged."""
     ref = str(ref or "").strip()
-    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:#(\d+))?", ref)
-    if not m:
-        raise ValueError("ref must be YYYY-MM-DD or YYYY-MM-DD#N (from a search result)")
-    day, idx = m.group(1), m.group(2)
-    if idx is not None:
-        hit = _store(ctx).chunk(f"{day}.log", int(idx))
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})#(\d+)", ref)
+    if m:
+        hit = _store(ctx).chunk(f"{m[1]}.log", int(m[2]))
         if hit is None:
             return f"No chunk {ref}."
         return f"ref={ref} at {hit['stamp']}\n{hit['text']}"
-    path = _store(ctx).logs_dir / f"{day}.log"
-    if not path.exists():
-        return f"No log for {day}. log_dates lists the days that have one."
-    text = path.read_text(encoding="utf-8", errors="replace")
-    cap = max(1000, ctx.page_chars - PAGE_FOOTER_RESERVE)
-    begin = max(0, int(start or 0))
-    end = min(len(text), begin + cap)
-    if end < len(text):
-        cut = text.rfind("\n### [", begin + cap // 2, end)
-        if cut > begin:
-            end = cut + 1
-    body = text[begin:end]
-    if begin > 0 or end < len(text):
-        body += (f"\n[chars {begin:,}-{end:,} of {len(text):,}"
-                 + (f"; call log_read with start={end} to continue]" if end < len(text) else "; end]"))
-    return body
+    directory = ctx.project_root / "logs" if ctx.project_root else _store(ctx).logs_dir
+    cap = min(ctx.page_chars, prompt_context.TOOL_OUTPUT_MAX) - 100
+    return logfiles.read_page(directory, ref, max(0, int(start)), max(1, cap))
 
 
 # --- schemas and dispatch -------------------------------------------------------------
@@ -978,11 +1167,13 @@ SCHEMAS: dict[str, dict] = {
                             "Defaults to the workspace.",
              "parameters": _obj({"pattern": _S, "path": {**_S, "description": "Directory to search"}},
                                 ["pattern"])},
-    "Grep": {"description": "Search file contents by regex (ripgrep). Defaults to the workspace.",
+    "Grep": {"description": "Search file contents. Use pattern for regex or literal=true for exact text. "
+                            "path is a file or directory (default workspace), glob filters files, e.g. *.py. "
+                            "offset counts result lines from zero. no_ignore=true includes ignored files.",
              "parameters": _obj({
                  "pattern": _S, "path": _S, "glob": {**_S, "description": "File filter, e.g. *.py"},
                  "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
-                 "ignore_case": _B, "line_numbers": _B, "after": _I, "before": _I, "context": _I,
+                 "literal": _B, "no_ignore": _B, "ignore_case": _B, "line_numbers": _B, "after": _I, "before": _I, "context": _I,
                  "multiline": _B, "type": {**_S, "description": "ripgrep file type, e.g. py"},
                  "head_limit": {**_I, "description": "Max lines returned (default 250)"},
                  "offset": _I}, ["pattern"])},
@@ -1011,7 +1202,7 @@ SCHEMAS: dict[str, dict] = {
                                         "query": _S, "limit": _I, "start": _I}, ["date_from"])},
     "log_dates": {"description": "List the days that have conversation logs.",
                   "parameters": _obj({}, [])},
-    "log_read": {"description": "Read a log chunk in full (ref like 2026-12-04#3 from a search hit) "
+    "log_read": {"description": "Read a tool result reference, search hit (2026-12-04#3) "
                                 "or a whole day's log (2026-12-04), paged with start.",
                  "parameters": _obj({"ref": _S, "start": _I}, ["ref"])},
 }
@@ -1024,6 +1215,7 @@ _IMPL = {
     "Glob": lambda c, a, _: fs_glob(c, a["pattern"], a.get("path")),
     "Grep": lambda c, a, _: fs_grep(
         c, a["pattern"], a.get("path"), a.get("glob"),
+        literal=a.get("literal", False), no_ignore=a.get("no_ignore", False),
         output_mode=a.get("output_mode") or "content", ignore_case=bool(a.get("ignore_case")),
         line_numbers=a.get("line_numbers") is not False, after=a.get("after"),
         before=a.get("before"), context=a.get("context"), multiline=bool(a.get("multiline")),
@@ -1049,11 +1241,77 @@ def schemas() -> list[dict]:
     return [{"type": "function", "function": {"name": n, **s}} for n, s in SCHEMAS.items()]
 
 
+_GREP_ALIASES = {
+    "-i": "ignore_case", "-n": "line_numbers", "-A": "after", "-B": "before",
+    "-C": "context", "-F": "literal", "fixed_strings": "literal", "include": "glob",
+    "limit": "head_limit", "query": "pattern",
+}
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate argument {key!r}")
+        result[key] = value
+    return result
+
+
+def parse_args(raw):
+    args = json.loads(raw, object_pairs_hook=_unique_fields)
+    if not isinstance(args, dict):
+        raise ValueError("expected an argument object")
+    return args
+
+
+def validate_args(name, args):
+    """Check the exact values sent to a tool, including legacy aliases."""
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be a JSON object")
+    schema = SCHEMAS[name]["parameters"]
+    normalized = {}
+    for key, value in args.items():
+        key = _ARG_ALIASES.get(key, key)
+        if name == "Grep":
+            key = _GREP_ALIASES.get(key, key)
+        if key in normalized:
+            raise ValueError(f"duplicate argument {key!r}")
+        rule = schema["properties"].get(key)
+        if rule is None:
+            raise ValueError(f"unknown argument {key!r}")
+        kind = rule["type"]
+        types = {"string": (str,), "boolean": (bool,), "integer": (int,), "number": (int, float)}
+        if type(value) not in types[kind]:
+            raise ValueError(f"{key} must be a {kind}")
+        if "enum" in rule and value not in rule["enum"]:
+            raise ValueError(f"{key} must be one of {', '.join(rule['enum'])}")
+        if kind in ("integer", "number"):
+            minimum = 1 if key in ("limit", "count", "max_chars", "head_limit") or (
+                name == "Read" and key == "offset") else 0
+            if (value < minimum or value > 2**63 - 1 or not math.isfinite(value)
+                    or (key == "timeout_s" and value <= 0)):
+                raise ValueError(f"{key} is out of range")
+        elif kind == "string":
+            value.encode("utf-8")
+            if key in ("path", "command", "url") and (not value.strip() or "\0" in value):
+                raise ValueError(f"invalid {key}")
+        normalized[key] = value
+    for key in schema["required"]:
+        if key not in normalized:
+            raise ValueError(f"missing required argument {key!r}")
+    return normalized
+
+
 async def dispatch(ctx: ToolContext, name: str, args: dict) -> str:
     """Run one tool call; always returns text for the tool message."""
-    if name not in _IMPL:
+    if name == "grep":
+        name = "Grep"
+    if not isinstance(name, str) or name not in _IMPL:
         return f"ERROR: unknown tool {name!r}. Available: {', '.join(SCHEMAS)}"
-    args = {_ARG_ALIASES.get(k, k): v for k, v in (args or {}).items()}
+    try:
+        args = validate_args(name, args)
+    except ValueError as exc:
+        return f"ERROR: {name}: {exc}. Tool was not run."
     cancel = threading.Event()
 
     def call():
@@ -1094,13 +1352,16 @@ def partial_write_args(name: str, raw: str) -> dict | None:
         return None
     for end in range(len(raw), max(0, len(raw) - 12), -1):      # the end may be half an escape
         try:
-            args = json.loads(raw[:end] + '"}')
+            args = parse_args(raw[:end] + '"}')
             break
         except ValueError:
             continue
     else:
         return None
-    args = {_ARG_ALIASES.get(k, k): v for k, v in args.items()}
+    try:
+        args = validate_args(name, args)
+    except ValueError:
+        return None
     path, content = args.get("path"), args.get("content")
     # content must be the value that was cut: a path cut short names another file
     if list(args)[-1] != "content" or not isinstance(content, str) or not isinstance(path, str) or not path:

@@ -70,6 +70,7 @@ def test_full_flow(app, project):
             app.screen.action_refresh()
             app.open_project(other)                          # hotswap
             await _wait(pilot, lambda: isinstance(app.screen, toolbelt.ChatScreen))
+            await pilot.pause()  # finish mounting the new header before teardown
             assert app.store.logs_dir == other.logs_dir
             assert app.tool_ctx.workspace == other.workspace
             await asyncio.to_thread(app.store.index)
@@ -105,4 +106,101 @@ def test_import_project_modal(app, tmp_path):
             await _wait(pilot, lambda: isinstance(app.screen, toolbelt.ChatScreen))
             assert app.project.name == "imported-repo"
             assert app.project.workspace == repo.resolve()
+    asyncio.run(go())
+
+
+def test_failed_open_and_save_do_not_lose_screen(app, project, monkeypatch):
+    async def go():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            project.workspace.rmdir()
+            project.workspace.write_text("file instead of directory")
+            assert not app.open_project(project)
+            assert app.project is app.store is app.tool_ctx is None
+            assert isinstance(app.screen, toolbelt.ProjectsScreen)
+            project.workspace.unlink()
+            assert app.open_project(project)
+            await pilot.pause()
+
+            def fail():
+                raise PermissionError("denied")
+
+            with monkeypatch.context() as test:
+                test.setattr(project, "save", fail)
+                app.close_project()
+                assert app.project is project
+                assert isinstance(app.screen, toolbelt.ChatScreen)
+            app.close_project()
+            await pilot.pause()
+            assert app.project is None
+    asyncio.run(go())
+
+
+def test_reload_only_when_visible_paths_may_change(app, project, monkeypatch):
+    app.fake.script = [text_reply("hi"), tool_reply("Write", {"path": "a", "content": "a"}),
+                       text_reply("created"), tool_reply("Edit", {"path": "a", "old": "a", "new": "b"}),
+                       text_reply("edited"), tool_reply("Bash", {"command": "echo ok"}), text_reply("ok")]
+
+    async def go():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.open_project(project)
+            await pilot.pause()
+            screen = app.screen
+            reloads = []
+            tree = screen.query_one("#file-tree", toolbelt.FileTree)
+            monkeypatch.setattr(tree, "reload", lambda: reloads.append(1))
+            for i, expected in enumerate((0, 1, 1, 1)):
+                screen.query_one("#chat-input").text = "go"
+                await pilot.press("enter")
+                await _wait(pilot, lambda: not screen.busy and len(project.messages) >= 2 * (i + 1))
+                assert len(reloads) == expected
+            assert (project.workspace / "a").read_text() == "b"
+
+    asyncio.run(go())
+
+
+def test_storage_modal_and_trash_cancel(app, project):
+    trash = projects.delete(projects.create("discard"))
+    async def go():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("s")
+            await _wait(pilot, lambda: isinstance(app.screen, toolbelt.StorageScreen) and not app.screen.running)
+            assert "Daily logs" in str(app.screen.query_one("#usage").render())
+            await pilot.click("#trash")
+            await pilot.pause()
+            assert isinstance(app.screen, toolbelt.Confirm)
+            await pilot.press("n")
+            await pilot.pause()
+            assert trash.exists()
+            await pilot.click("#back")
+            await pilot.pause()
+            assert isinstance(app.screen, toolbelt.ProjectsScreen)
+    asyncio.run(go())
+
+
+def test_context_editor(app, project):
+    async def go():
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("enter", "f8")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, toolbelt.ContextSettings)
+            screen.inputs["total"].value = "10"
+            await pilot.press("ctrl+s")
+            assert app.screen is screen
+            screen.inputs["total"].value = "32768"
+            screen.inputs["thinking"].value = "512"
+            await pilot.press("ctrl+s")
+            assert app.project.data["context_limits"] == {"total": 32768, "thinking": 512}
+            await pilot.press("f8")
+            app.screen.reset_draft()
+            await pilot.press("escape")
+            assert app.project.data["context_limits"]["thinking"] == 512
+            await pilot.press("f8")
+            app.screen.reset_draft()
+            await pilot.press("ctrl+s")
+            assert "context_limits" not in app.project.data
     asyncio.run(go())

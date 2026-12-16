@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from rich.markup import escape
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -25,9 +26,11 @@ import config
 import diffstore
 import logmem
 import projects
+import storage
 import tools
 from editor import DiffScreen, EditorScreen, FileAction
 from panel import SidePanel, k
+from settings import ContextSettings
 from provider import THINK_LEVELS, Provider
 
 THINK_CYCLE = [None] + THINK_LEVELS          # None = auto: send nothing
@@ -167,9 +170,92 @@ class Confirm(ModalScreen):
 
 # --- projects screen --------------------------------------------------------------------
 
+class StorageScreen(ModalScreen):
+    BINDINGS = [Binding("escape", "back", "Back")]
+    DEFAULT_CSS = """
+    StorageScreen { align: center middle; }
+    StorageScreen > Vertical { width: 64; height: auto; max-height: 100%;
+        overflow-y: auto; padding: 0 2; background: $surface; border: round $primary; }
+    StorageScreen Horizontal { height: 3; }
+    StorageScreen Button { width: 1fr; min-width: 10; }
+    StorageScreen #usage { margin: 1 0; }
+    """
+
+    def __init__(self, project):
+        super().__init__()
+        self.project = project
+        self.running = False
+
+    def compose(self):
+        with Vertical():
+            name = self.project.name if self.project else "Toolbelt"
+            yield Static(f"Storage · {name}", markup=False, classes="modal-title")
+            yield Static("Calculating sizes…", id="usage", markup=False)
+            if self.project:
+                with Horizontal():
+                    yield Button("Archive logs", id="compress")
+                    yield Button("Compact index", id="compact")
+                    yield Button("Clean spills", id="spills")
+            with Horizontal():
+                yield Button("Refresh", id="sizes")
+                yield Button("Empty trash", id="trash", variant="error")
+                yield Button("Back", id="back")
+            yield Static("", id="maintenance-status", markup=False)
+
+    def on_mount(self):
+        self.maintain("sizes")
+
+    def action_back(self):
+        if not self.running:
+            self.dismiss()
+
+    def on_button_pressed(self, event):
+        action = event.button.id
+        if self.running:
+            return
+        if action == "back":
+            self.action_back()
+        elif action == "trash":
+            try:
+                reviewed = storage.trash_items()
+            except OSError as exc:
+                self.notify(str(exc), severity="error")
+                return
+            if not reviewed:
+                self.notify("No trashed projects to remove.")
+                return
+            self.app.push_screen(Confirm(f"Permanently delete {len(reviewed)} trashed projects "
+                                         "and their local workspaces?"),
+                                 lambda yes: self.maintain(action, reviewed) if yes else None)
+        elif action == "spills":
+            self.app.push_screen(Confirm("Delete unreferenced legacy tool outputs for this project?"),
+                                 lambda yes: self.maintain(action) if yes else None)
+        else:
+            self.maintain(action)
+
+    @work(exclusive=True)
+    async def maintain(self, action, reviewed=None):
+        self.running = True
+        status = self.query_one("#maintenance-status", Static)
+        status.update("Working…")
+        try:
+            message = ""
+            if action == "trash":
+                message = await asyncio.to_thread(storage.empty_trash, reviewed)
+            elif action != "sizes":
+                message = await asyncio.to_thread(storage.maintain, self.project, action)
+            report = await asyncio.to_thread(storage.report, self.project)
+            self.query_one("#usage", Static).update(report)
+            status.update(message)
+        except Exception as exc:
+            status.update(f"Storage operation failed: {exc}")
+        finally:
+            self.running = False
+
+
 class ProjectsScreen(Screen):
     BINDINGS = [Binding("n", "new", "New"), Binding("i", "import", "Import"),
-                Binding("d,delete", "delete", "Delete"),
+                Binding("s", "storage", "Storage"), Binding("d,delete", "delete", "Delete"),
                 Binding("r", "refresh", "Refresh"), Binding("q", "app.quit", "Quit")]
 
     def compose(self) -> ComposeResult:
@@ -188,16 +274,23 @@ class ProjectsScreen(Screen):
     def action_refresh(self) -> None:
         lv = self.query_one("#pj-list", ListView)
         lv.clear()
-        self._items = projects.list_projects()
+        errors = []
+        try:
+            self._items = projects.list_projects(errors)
+        except OSError as exc:
+            self._items = []
+            errors.append(str(exc))
+        if errors:
+            self.notify(f"Could not load {len(errors)} project(s). {errors[0]}", severity="error", timeout=12)
         for p in self._items:
             d = p.data
             upd = (d.get("updated") or "")[:16].replace("T", " ")
             ctx = d.get("context_tokens") or 0
             lv.append(ListItem(Static(
-                f"[b]{p.name}[/b]  [dim]{upd}   ctx {k(ctx)}   "
-                f"{len(d.get('messages') or [])} msgs   {p.workspace}[/dim]")))
+                f"[b]{escape(p.name)}[/b]  [dim]{escape(upd)}   ctx {k(ctx)}   "
+                f"{len(d.get('messages') or [])} msgs   {escape(str(p.workspace))}[/dim]")))
         status = self.query_one("#pj-status", Static)
-        status.update("[dim]enter open · n new · i import · d delete · q quit[/dim]" if self._items
+        status.update("[dim]enter open · n new · i import · s storage · d delete · q quit[/dim]" if self._items
                       else "No projects yet. Press [b]n[/b] to create one or [b]i[/b] to import a directory.")
         if self._items:
             self.call_after_refresh(setattr, lv, "index", 0)
@@ -236,9 +329,12 @@ class ProjectsScreen(Screen):
             except Exception as exc:
                 self.notify(f"Could not import: {exc}", severity="error", timeout=8)
                 return
-            self.app.open_project(p)
-            self.app.notify(f"Imported {p.name} from {p.workspace}")
+            if self.app.open_project(p):
+                self.app.notify(f"Imported {p.name} from {p.workspace}")
         self.app.push_screen(ImportProject(), imported)
+
+    def action_storage(self):
+        self.app.push_screen(StorageScreen(self._selected()))
 
     def action_delete(self) -> None:
         p = self._selected()
@@ -280,6 +376,7 @@ class ChatScreen(Screen):
         # priority: TextArea binds F6 (select line) and would swallow it
         Binding("f3", "cycle_model", "Model", priority=True),
         Binding("f6", "cycle_thinking", "Think", priority=True),
+        Binding("f8", "context_settings", "Limits", priority=True),
         Binding("f7", "toggle_reasoning", "Show thinking", priority=True),
         Binding("ctrl+b", "toggle_files", "Files", priority=True),
         Binding("ctrl+t", "toggle_panel", "Stats", priority=True),
@@ -323,9 +420,11 @@ class ChatScreen(Screen):
 
     @on(Checkbox.Changed, "#show-hidden")
     def _show_hidden_changed(self, event: Checkbox.Changed) -> None:
+        if self.show_hidden_files == event.value:
+            return
         self.show_hidden_files = event.value
         self.project.data["show_hidden_files"] = event.value
-        self.project.save()
+        self.app.save_project()
         tree = self.query_one("#file-tree", FileTree)
         tree.show_hidden = event.value
         tree.reload()
@@ -345,11 +444,16 @@ class ChatScreen(Screen):
                 except (OSError, ValueError, UnicodeDecodeError) as exc:
                     self.notify(f"Cannot open {path.name}: {exc}", severity="error", timeout=8)
             elif action == "delete":
+                try:
+                    reviewed = diffstore.version(path)
+                except OSError as exc:
+                    self.notify(f"Cannot check file: {exc}", severity="error")
+                    return
                 def go(yes):
                     if not yes:
                         return
                     try:
-                        backup = diffstore.delete_with_backup(self.project.workspace, path)
+                        backup = diffstore.delete_with_backup(self.project.workspace, path, expected=reviewed)
                     except OSError as exc:
                         self.notify(f"Delete failed: {exc}", severity="error", timeout=8)
                         return
@@ -375,6 +479,12 @@ class ChatScreen(Screen):
         box.mount(self._bubble(role, text))
         box.scroll_end(animate=False)
 
+    def action_context_settings(self):
+        if self.busy:
+            self.notify("Wait for the turn to finish before changing limits.")
+            return
+        self.app.push_screen(ContextSettings(), lambda _: self.refresh_badges())
+
     def refresh_badges(self) -> None:
         prov = self.app.provider
         model = prov.model_for(self.project) if prov else "?"
@@ -383,7 +493,7 @@ class ChatScreen(Screen):
         c = THINK_COLORS.get(level, "dim")
         try:
             self.query_one("#think-badge", Static).update(f"[{c}]think:{level or 'auto'}[/{c}]")
-            window = prov.window_for(model) if prov else 0
+            window = prov.limits_for(self.project).total if prov else 0
             used = self.project.data.get("context_tokens") or 0
             pct = used / window if window else 0
             col = "red" if pct >= 0.8 else "yellow" if pct >= 0.6 else "dim"
@@ -406,7 +516,7 @@ class ChatScreen(Screen):
     def action_toggle_files(self) -> None:
         self.show_files = not self.show_files
         self.project.data["show_files"] = self.show_files
-        self.project.save()
+        self.app.save_project()
         self.query_one("#files", Vertical).toggle_class("collapsed")
         if self.show_files:
             self.query_one("#file-tree", FileTree).reload()
@@ -414,7 +524,7 @@ class ChatScreen(Screen):
     def action_toggle_panel(self) -> None:
         self.show_stats = not self.show_stats
         self.project.data["show_stats"] = self.show_stats
-        self.project.save()
+        self.app.save_project()
         side = self.query_one("#side", SidePanel)
         side.toggle_class("collapsed")
         if self.show_stats:
@@ -423,7 +533,7 @@ class ChatScreen(Screen):
     def action_toggle_reasoning(self) -> None:
         self.show_reasoning = not self.show_reasoning
         self.project.data["show_reasoning"] = self.show_reasoning
-        self.project.save()
+        self.app.save_project()
         for pane in self._thinking_panes:
             pane.collapsed = not self.show_reasoning
         self.notify(f"Thinking pane: {'expanded' if self.show_reasoning else 'collapsed'}")
@@ -436,7 +546,7 @@ class ChatScreen(Screen):
         new = THINK_CYCLE[(THINK_CYCLE.index(cur) + 1) % len(THINK_CYCLE)] if cur in THINK_CYCLE else None
         self.project.data["thinking"] = new
         self.app.provider and setattr(self.app.provider, "think_rejected", False)
-        self.project.save()
+        self.app.save_project()
         self.refresh_badges()
         self.notify(f"Thinking: {new or 'auto'}")
 
@@ -449,7 +559,7 @@ class ChatScreen(Screen):
         cur = prov.model_for(self.project)
         i = prov.models.index(cur) if cur in prov.models else -1
         self.project.data["model"] = prov.models[(i + 1) % len(prov.models)]
-        self.project.save()
+        self.app.save_project()
         self.refresh_badges()
         self.notify(f"Model: {self.project.data['model']}")
 
@@ -472,6 +582,7 @@ class ChatScreen(Screen):
     async def run_turn(self, text: str) -> None:
         app = self.app
         self.busy = True
+        app.tool_ctx.tree_changed = app.tool_ctx.backup_changed = False
         self.refresh_badges()
         box = self.query_one("#messages", VerticalScroll)
         thinking_text = Static("", markup=False)
@@ -518,6 +629,9 @@ class ChatScreen(Screen):
                 box.mount(row, before=live)
                 box.scroll_end(animate=False)
 
+            def on_warning(self, message):
+                screen.notify(message, severity="warning", timeout=10)
+
             def on_tool_done(self, name):
                 if tool_rows:
                     label, spinner = tool_rows.pop(0)
@@ -525,7 +639,7 @@ class ChatScreen(Screen):
                     label.update(str(label.render()).replace("⚙", "✓", 1))
 
             def on_trim(self, rep):
-                screen.notify(f"Context at cap: moved {rep['dropped_msgs']} older messages to the "
+                screen.notify(f"Context trimmed: moved {rep['dropped_msgs']} older messages to the "
                               f"logs (~{k(rep['before'])} → ~{k(rep['after'])} tokens)", timeout=8)
 
             def on_usage(self):
@@ -543,21 +657,24 @@ class ChatScreen(Screen):
                             await app.provider.refresh_models()
                         except Exception as exc:
                             config.log(f"models refresh failed: {exc}")
-                    reply, status = await app.provider.run_turn(self.project, text, app.tool_ctx, UI())
+                    reply, status = await app.provider.run_turn(
+                        self.project, text, app.tool_ctx, UI(), defer_save=True)
             if not thinking_text.render():
                 thinking.remove()
                 if thinking in self._thinking_panes:
                     self._thinking_panes.remove(thinking)
             live.remove()
             self.project.add_message("assistant", reply)
-            self.project.save()
+            self.app.save_project()
             self.add_bubble("assistant", reply)
         finally:
             self.busy = False
             self._turn_worker = None
             self.refresh_badges()
             try:
-                self.query_one("#file-tree", FileTree).reload()
+                ctx = app.tool_ctx
+                if self.show_files and ctx and (ctx.tree_changed or (self.show_hidden_files and ctx.backup_changed)):
+                    self.query_one("#file-tree", FileTree).reload()
             except NoMatches:
                 pass
             app.index_in_background()
@@ -592,16 +709,23 @@ class Toolbelt(App):
     #think-badge { width: 16; padding: 0 1; content-align: center middle; }
     #ctx-badge { width: 18; padding: 0 1; content-align: right middle; }
     NewProject, ImportProject, Confirm, FileAction { align: center middle; }
-    #file-action-box { width: 44; height: auto; padding: 1 2; border: round $primary; background: $surface; }
-    #file-action-box Button { width: 1fr; margin-top: 1; }
-    .editor-bar { height: 3; }
-    .editor-path { width: 1fr; padding: 1; text-style: bold; }
+    #file-action-box, #confirm-box {
+        width: 40; max-width: 100%; height: auto; padding: 1;
+        border: round $primary; background: $surface;
+    }
+    #file-actions, #confirm-btns, #diff-actions { height: 1; align-horizontal: center; }
+    #file-actions Button, #confirm-btns Button, .editor-bar Button, #diff-revert {
+        width: 8; min-width: 0; height: 1; border: none !important;
+    }
+    #file-diff, #file-cancel, #file-delete { margin-left: 1; }
+    .editor-bar { height: 1; }
+    .editor-path { width: 1fr; padding: 0 1; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
     .editor-bar Button { margin: 0 1 0 0; }
     #editor-text { height: 1fr; border: round $primary; }
     #diff-docs { height: 1fr; }
     .diff-doc { width: 1fr; }
     #diff-left, #diff-right { height: 1fr; border: round $primary; }
-    #diff-revert { width: 1fr; height: 3; text-style: bold; }
+    #diff-revert { width: 24; text-style: bold; }
     #modal-box { width: 70; height: auto; padding: 1 2; border: round $primary; background: $surface; }
     #modal-box Input { margin: 1 0 0 0; }
     #import-box { width: 90; height: 80%; padding: 1 2; border: round $primary; background: $surface; }
@@ -611,10 +735,9 @@ class Toolbelt(App):
     #import-btns Button { margin: 0 2; }
     .modal-title { text-style: bold; }
     .dim { color: $text-muted; margin-top: 1; }
-    #confirm-box { width: 50; height: auto; padding: 1 2; border: round $warning; background: $surface; }
-    #confirm-q { width: 1fr; text-align: center; text-style: bold; margin-bottom: 1; }
-    #confirm-btns { width: 1fr; height: auto; align-horizontal: center; }
-    #confirm-btns Button { margin: 0 2; }
+    #confirm-box { width: 36; border: round $warning; }
+    #file-action-box .modal-title, #confirm-q { width: 1fr; text-align: center; text-style: bold; margin-bottom: 1; }
+    #confirm-btns Button { margin: 0 1; }
     """
 
     def __init__(self):
@@ -628,6 +751,7 @@ class Toolbelt(App):
 
     async def on_mount(self) -> None:
         self.push_screen(ProjectsScreen())
+        self.run_worker(tools.cleanup_snapshots, thread=True, group="snapshot-cleanup")
         await self.connect()
 
     async def connect(self) -> None:
@@ -648,34 +772,69 @@ class Toolbelt(App):
                         severity="warning", timeout=10)
 
     # project hotswap
-    def open_project(self, p: projects.Project) -> None:
-        self.close_store()
-        self.project = p
+    def open_project(self, p: projects.Project) -> bool:
+        if self.project is not None:
+            self.notify("Close the current project before opening another.", severity="warning")
+            return False
+        store = None
         try:
-            self.store = logmem.LogStore(p.logs_dir, p.index_path)
+            restored = p.open()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.notify(f"Cannot open {p.name}: {exc}", severity="error", timeout=12)
+            return False
+        try:
+            if diffstore.recover(p.workspace):
+                self.notify("Recovered an interrupted file swap")
+            try:
+                store = logmem.LogStore(p.logs_dir, p.index_path)
+            except Exception as exc:
+                self.notify(f"Log search unavailable: {exc}", severity="error", timeout=10)
+            ctx = tools.ToolContext(workspace=p.workspace, write_roots=p.write_roots(),
+                                    store=store, project_root=p.root)
+            screen = ChatScreen(p)
+            self.project, self.store, self.tool_ctx = p, store, ctx
+            self.push_screen(screen)
         except Exception as exc:
-            self.store = None
-            self.notify(f"Log search unavailable: {exc}", severity="error", timeout=10)
-        self.tool_ctx = tools.ToolContext(workspace=p.workspace, write_roots=p.write_roots(),
-                                          store=self.store, project_root=p.root)
-        if not self.tool_ctx.write_roots:
-            self.notify("Workspace is not usable as a sandbox root; writes and Bash are off.",
-                        severity="warning", timeout=10)
-        p.workspace.mkdir(parents=True, exist_ok=True)
-        self.push_screen(ChatScreen(p))
+            self.project = self.store = self.tool_ctx = None
+            p.release()
+            if store is not None:
+                store.close()
+            self.notify(f"Cannot initialize {p.name}: {exc}", severity="error", timeout=12)
+            return False
+        if restored:
+            self.notify(f"Recovered chat from {restored}. Review settings and recent entries before continuing.",
+                        severity="warning", timeout=12)
         self.index_in_background()
+        return True
+
+    def save_project(self) -> bool:
+        if self.project is None:
+            return True
+        try:
+            self.project.save()
+            return True
+        except (OSError, ValueError) as exc:
+            config.log(f"project save failed: {exc}")
+            self.notify(f"Save failed: {exc}. Changes remain in memory. Check storage and permissions.",
+                        severity="error", timeout=12)
+            return False
 
     def close_project(self) -> None:
-        if self.project is not None:
-            self.project.save()
+        if not self.save_project():
+            return
         self.close_store()
+        if self.project is not None:
+            self.project.release()
         self.project = None
         self.tool_ctx = None
         self.pop_screen()
 
     def close_store(self) -> None:
         if self.store is not None:
-            self.store.close()
+            try:
+                self.store.close()
+            except Exception as exc:
+                config.log(f"Log index close failed: {exc}")
             self.store = None
 
     @work(thread=True, exclusive=True, group="index")
@@ -684,6 +843,12 @@ class Toolbelt(App):
         if store is None:
             return
         try:
+            try:
+                archived = store.maintain()
+                if archived:
+                    config.log(f"Archived {archived} daily logs")
+            except Exception as exc:
+                config.log(f"Archive maintenance failed: {exc}")
             n = store.index()
             if n:
                 config.log(f"indexed {n} new log chunks")
@@ -691,9 +856,12 @@ class Toolbelt(App):
             config.log(f"index failed: {type(exc).__name__}: {exc}")
 
     async def on_unmount(self) -> None:
-        if self.project is not None:
-            self.project.save()
-        self.close_store()
+        try:
+            self.save_project()
+            self.close_store()
+        finally:
+            if self.project is not None:
+                self.project.release()
         if self.provider is not None:
             await self.provider.aclose()
 

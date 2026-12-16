@@ -93,13 +93,10 @@ def shrink_old_tool_results(wire: list[dict], spare_last: int,
     for m in wire[:max(0, len(wire) - spare_last)]:
         c = m.get("content")
         if m.get("role") == "tool" and isinstance(c, str) and len(c) > max_chars:
-            if "[context trim:" in c and len(c) <= max_chars + 200:
-                continue
-            head = max_chars * 2 // 3
-            tail = max_chars - head
-            m["content"] = (c[:head] + f"\n… [context trim: {len(c) - max_chars:,} chars cut "
-                            "from an older tool result; the full result is in the daily log] …\n"
-                            + c[-tail:])
+            marker = "\n… [context trim: full result in daily log] …\n"
+            room = max(0, max_chars - len(marker))
+            tail = room // 3
+            m["content"] = c[:room-tail] + marker[:max_chars] + (c[-tail:] if tail else "")
             n += 1
     return n
 
@@ -122,9 +119,9 @@ def shrink_old_calls(wire: list[dict], spare_last: int, max_chars: int = OLD_TOO
             args = json.loads(fn["arguments"])
             for k, v in args.items():
                 if isinstance(v, str) and len(v) > max_chars and "[context trim:" not in v:
-                    half = max_chars // 2
-                    args[k] = (v[:half] + f"\n… [context trim: {len(v) - 2 * half:,} chars not shown here; "
-                               "the call ran with the full text] …\n" + v[-half:])
+                    marker = "\n… [context trim: call ran with full text] …\n"
+                    half = max(0, max_chars - len(marker)) // 2
+                    args[k] = v[:half] + marker[:max_chars] + (v[-half:] if half else "")
             fn["arguments"] = json.dumps(args, ensure_ascii=False)
         n += msg_chars(m) < before
     return n
@@ -155,17 +152,31 @@ def strip_completed_turns(wire: list[dict]) -> list[dict]:
     return out
 
 
-def fit(data: dict, system_chars: int, window: int) -> dict | None:
+def fit(data: dict, system_chars: int, window: int, *, limits=None) -> dict | None:
     """Trim data['wire'] in place if it is over the cap. Returns a report or None.
     `system_chars` is the fixed overhead: system prompt plus tool schemas."""
-    cpt = chars_per_token(data)
-    cap = int(window * TRIM_AT)
+    cpt = limits.cpt if limits else chars_per_token(data)
+    cap = int(window * limits.trim_at / 100) if limits else int(window * TRIM_AT)
+    keep = limits.keep_turns if limits else KEEP_TURNS
+    old_chars = int(limits.older * cpt) if limits else OLD_TOOL_OUTPUT_MAX
+    tight = min(500, old_chars)
 
     def est() -> int:
         return estimate_tokens(data.get("wire") or [], cpt) + int(system_chars / cpt)
 
     before = est()
-    if before < cap:
+    # Only whole prior turns count against the chat-history allowance.
+    chat_keep = None
+    if limits:
+        wire = data.get("wire") or []
+        starts = turn_starts(wire)
+        chars = 0
+        for i in range(len(starts) - 2, -1, -1):
+            chars += sum(msg_chars(m) for m in wire[starts[i]:starts[i + 1]])
+            if chars > limits.chat * cpt:
+                chat_keep = len(starts) - i - 1
+                break
+    if before < cap and chat_keep is None:
         return None
     report = {"before": before, "dropped_msgs": 0, "shrunk": 0}
 
@@ -185,21 +196,24 @@ def fit(data: dict, system_chars: int, window: int) -> dict | None:
         data["wire"] = kept
         report["dropped_msgs"] += len(dropped)
 
-    drop_to(KEEP_TURNS)
+    if chat_keep is not None:
+        drop_to(chat_keep)
+    if before >= cap:
+        drop_to(keep)
     if est() >= cap:
-        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=6)
+        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=6, max_chars=old_chars)
     if est() >= cap:
         # Spare the newest call and its result: the model may be continuing that file.
-        report["shrunk"] += shrink_old_calls(data["wire"], spare_last=2)
+        report["shrunk"] += shrink_old_calls(data["wire"], spare_last=2, max_chars=old_chars)
     if est() >= window:
         # The cap is a trigger, the window is a wall: get under the wall even
         # if that means shrinking the current turn's tool results or keeping
         # only the current turn. Full results remain in the tagged logs.
-        report["shrunk"] += shrink_old_calls(data["wire"], spare_last=0)
-        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=0, max_chars=500)
+        report["shrunk"] += shrink_old_calls(data["wire"], spare_last=0, max_chars=old_chars)
+        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=0, max_chars=tight)
     if est() >= window:
         drop_to(1)
-        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=0, max_chars=500)
+        report["shrunk"] += shrink_old_tool_results(data["wire"], spare_last=0, max_chars=tight)
     report["after"] = est()
     report["over_cap"] = report["after"] >= cap
     report["over_window"] = report["after"] >= window
@@ -233,8 +247,21 @@ def spill(spill_dir: Path, call_id: str, text: str) -> Path | None:
         return None
 
 
-def cut_tool_output(spill_dir: Path, call_id: str, text: str) -> str:
-    """Keep head + tail of a long tool result; the whole thing goes to spill/."""
+def tool_preview(text, ref, max_chars):
+    """Keep a bounded head and tail with a retrievable full-result reference."""
+    if len(text) <= max_chars:
+        return text, ""
+    marker = f"\n[… {len(text):,} characters trimmed. log_read ref={ref}]\n"
+    room = max(0, max_chars - len(marker))
+    marker = marker.replace(f"{len(text):,}", f"{len(text) - room:,}", 1)
+    tail = room // 4
+    return text[:room - tail] + marker + (text[-tail:] if tail else ""), marker
+
+
+def cut_tool_output(spill_dir: Path, call_id: str, text: str, *, ref=None) -> str:
+    """Use a durable log reference when available, otherwise keep a standalone spill."""
+    if ref:
+        return tool_preview(text, ref, TOOL_OUTPUT_MAX)[0]
     if len(text) <= TOOL_OUTPUT_MAX:
         return text
     path = spill(spill_dir, call_id, text)

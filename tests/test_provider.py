@@ -312,3 +312,261 @@ def test_connection_failures_are_retried_before_the_first_chunk(monkeypatch, fai
         with pytest.raises(httpx.ConnectError):
             asyncio.run(collect())
     assert len(calls) == 3
+
+
+def _stream_response(chunks, suffix=""):
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + suffix
+    return lambda request: httpx.Response(200, text=body)
+
+
+@pytest.mark.parametrize("suffix", ["", "data: {broken\n\n", "data: []\n\n"])
+def test_invalid_stream_does_not_commit_tools(project, suffix):
+    events = tool_reply("Write", {"path": "no", "content": "wrong\n"})[:2]
+    prov, srv, ctx = _setup(project, [_stream_response(events, suffix)])
+    reply, status = asyncio.run(prov.run_turn(project, "go", ctx, UI()))
+    assert status == "error" and "stream" in reply
+    assert not (project.workspace / "no").exists()
+    assert len(srv.requests) == 1
+
+
+def test_finish_reason_without_done_is_valid(project):
+    prov, srv, ctx = _setup(project, [_stream_response(text_reply("ok"))])
+    assert asyncio.run(prov.run_turn(project, "go", ctx, UI())) == ("ok", "ok")
+
+
+@pytest.mark.parametrize("finish", [None, "length", "content_filter"])
+def test_partial_text_visible_on_error(project, finish):
+    chunks = text_reply("partial text")[:2]
+    chunks[-1]["choices"][0]["finish_reason"] = finish
+    prov, srv, ctx = _setup(project, [_stream_response(chunks)])
+    reply, status = asyncio.run(prov.run_turn(project, "go", ctx, UI()))
+    assert status == "error" and "partial text" in reply and "Error" in reply
+
+
+def test_storage_error_stops_turn(project, monkeypatch):
+    prov, srv, ctx = _setup(project, [text_reply("ok")])
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(project, "save", fail)
+    reply, status = asyncio.run(prov.run_turn(project, "go", ctx, UI()))
+    assert status == "error" and "disk full" in reply
+    assert not srv.requests and project.wire[-1]["content"].endswith("go")
+
+
+def test_duplicate_argument_cannot_change_destination(project):
+    bad = _broken_call("Write", '{"path":"a","path":"b","content":"x"}', "tool_calls")
+    prov, srv, ctx = _setup(project, [bad, text_reply("corrected")])
+    reply, status = asyncio.run(prov.run_turn(project, "go", ctx, UI()))
+    assert status == "ok" and reply == "corrected"
+    assert "NOT run" in srv.requests[-1]["messages"][-1]["content"]
+    assert not list(project.workspace.iterdir())
+
+
+def test_repeated_grep_warns_then_stops_and_retains_progress(project):
+    script = [tool_reply("Write", {"path": "progress", "content": "saved"})]
+    script.extend(tool_reply("Grep", {"pattern": "missing"}, f"g{i}") for i in range(4))
+    prov, srv, ctx = _setup(project, script)
+    reply, status = asyncio.run(prov.run_turn(project, "search", ctx, UI()))
+    assert status == "stopped" and len(srv.requests) == 5
+    assert "Change the pattern" in srv.requests[3]["messages"][-1]["content"]
+    assert "Grep" in reply and "progress" in reply
+    assert (project.workspace / "progress").read_text() == "saved"
+    assert project.wire[-1]["content"] == reply
+    assert [m["role"] for m in project.wire] == ["user", "assistant"]
+    srv.script.append(text_reply("continued"))
+    assert asyncio.run(prov.run_turn(project, "resume", ctx, UI())) == ("continued", "ok")
+
+
+def test_failed_edits_group_by_file(project):
+    (project.workspace / "a").write_text("original")
+    script = [tool_reply("Read", {"path": "a"})]
+    script.extend(tool_reply("Edit", {"path": "a", "old": f"missing{i}", "new": "x"})
+                  for i in range(4))
+    prov, srv, ctx = _setup(project, script)
+    reply, status = asyncio.run(prov.run_turn(project, "edit", ctx, UI()))
+    assert status == "stopped" and "Edit failed repeatedly for a" in reply
+    assert "exact, unique" in srv.requests[3]["messages"][-1]["content"]
+    assert (project.workspace / "a").read_text() == "original"
+
+
+def test_read_rechecks_disk_and_does_not_repeat_visible_page(project):
+    path = project.workspace / "a"
+    path.write_text("x" * 500)
+    read = tool_reply("Read", {"path": "a"})
+
+    def change(body):
+        from fake_server import sse
+        path.write_text("y" * 500)
+        return sse(read)
+
+    prov, srv, ctx = _setup(project, [read, read, change, text_reply("done")])
+    assert asyncio.run(prov.run_turn(project, "read", ctx, UI())) == ("done", "ok")
+    assert "verified unchanged" in srv.requests[2]["messages"][-1]["content"]
+    assert "y" * 500 in srv.requests[3]["messages"][-1]["content"]
+    assert not any("_read" in msg for req in srv.requests for msg in req["messages"])
+
+
+def test_successful_edits_reset_repetitions(project):
+    path = project.workspace / "f"
+    path.write_text("a")
+    read = tool_reply("Read", {"path": "f"})
+    edit = tool_reply("Edit", {"path": "f", "old": "a", "new": "b"})
+    prov, srv, ctx = _setup(project, [read] * 3 + [edit] + [read] * 3 + [text_reply("done")])
+    assert asyncio.run(prov.run_turn(project, "edit", ctx, UI())) == ("done", "ok")
+    assert path.read_text() == "b"
+
+
+def test_batch_counts_once_and_alternating_loops_stop(project):
+    guard = P.TurnGuard()
+    for i in range(7):
+        guard.begin_round()
+        for _ in range(5):
+            guard.observe("Grep", {}, "same", i % 2)
+        guard.finish_round()
+        assert bool(guard.stop_reason) == (i == 6)
+
+
+def test_response_reserve_refits_and_rejects_impossible_prompt(project):
+    prov, srv, ctx = _setup(project, [text_reply("ok")])
+    prov.windows["m1"] = 4096
+    project.wire.extend([{"role": "user", "content": "older" * 900},
+                         {"role": "assistant", "content": "answer"}])
+    assert asyncio.run(prov.run_turn(project, "new", ctx, UI())) == ("ok", "ok")
+    assert srv.requests[0]["max_tokens"] >= 1024
+    reply, status = asyncio.run(prov.run_turn(project, "x" * 9000, ctx, UI()))
+    assert status == "stopped" and "1,024-token reply" in reply
+    assert len(srv.requests) == 1
+
+
+def test_round_limit_reports_stop(project, monkeypatch):
+    monkeypatch.setattr(P, "MAX_TOOL_ROUNDS", 1)
+    prov, srv, ctx = _setup(project, [tool_reply("Read", {"path": "missing"})])
+    reply, status = asyncio.run(prov.run_turn(project, "go", ctx, UI()))
+    assert status == "stopped" and "limit of 1" in reply
+
+
+def test_model_grep_aliases_use_native_search(project):
+    (project.workspace / "main.py").write_text("First\nCall(1)\n")
+    script = [tool_reply("grep", {"pattern": "call(", "include": "*.py",
+                                  "-i": True, "-F": True, "-B": 1, "-n": True}),
+              text_reply("found")]
+    prov, srv, ctx = _setup(project, script)
+    ui = UI()
+    assert asyncio.run(prov.run_turn(project, "search", ctx, ui)) == ("found", "ok")
+    result = srv.requests[1]["messages"][-1]["content"]
+    assert "main.py:2:Call(1)" in result and "main.py-1-First" in result
+    assert [name for name, _ in ui.tools] == ["Grep"]
+
+
+def test_tool_rounds_checkpoint_only_at_boundaries(project, monkeypatch):
+    prov, srv, ctx = _setup(project, [
+        tool_reply("Write", {"path": "a", "content": "a"}),
+        tool_reply("Read", {"path": "a"}),
+        tool_reply("Edit", {"path": "a", "old": "a", "new": "b"}),
+        text_reply("done"),
+    ])
+    calls = []
+    save = project.save
+
+    def record():
+        calls.append([m["role"] for m in project.wire])
+        save()
+
+    monkeypatch.setattr(project, "save", record)
+    assert asyncio.run(prov.run_turn(project, "go", ctx, UI())) == ("done", "ok")
+    assert calls == [["user"], ["user", "assistant"]]
+    assert (project.workspace / "a").read_text() == "b"
+    transcript = next(project.logs_dir.glob("*.log")).read_text()
+    headers = [line for line in transcript.splitlines() if line.startswith("### [")]
+    assert sum("[tool result]" in line for line in headers) == 3
+
+
+def test_long_output_logged_once_and_readable(project, monkeypatch):
+    import re
+    output = "unique-left-marker" + "x" * 40000 + "unique-right-marker\n"
+    prov, srv, ctx = _setup(project, [tool_reply("Read", {"path": "a"}), text_reply("done")])
+
+    async def fake(*args):
+        return output
+
+    monkeypatch.setattr(tools, "dispatch", fake)
+    assert asyncio.run(prov.run_turn(project, "read", ctx, UI())) == ("done", "ok")
+    content = srv.requests[-1]["messages"][-1]["content"]
+    ref = re.search(r"ref=([0-9@+-]+)", content)[1]
+    assert tools.log_read(ctx, ref).startswith("unique-left-marker")
+    assert tools.log_read(ctx, ref, 40000).endswith("unique-right-marker\n")
+    assert not list(project.spill_dir.iterdir())
+    assert next(project.logs_dir.glob("*.log")).read_text().count("unique-left-marker") == 1
+
+
+def test_api_profiles(project):
+    prov, srv, ctx = _setup(project, [text_reply("ok") for _ in range(4)])
+    srv.models = [
+        dict(id="s", meta={"n_ctx": 8192}, status={}, architecture={}, max_model_len=8192,
+             context_length=8192, max_context_length=8192),
+        dict(id="l", owned_by="llamacpp"), dict(id="v", owned_by="vllm"),
+        dict(id="other", supported_parameters=["num_ctx", "max_completion_tokens"]),
+    ]
+    asyncio.run(prov.refresh_models())
+    project.data["context_limits"] = dict(total=8192, thinking=256, response=1024)
+    for model, profile, field in [("s", "strata", "reasoning_budget_tokens"),
+                                  ("l", "llama", "reasoning_budget_tokens"),
+                                  ("v", "vllm", "thinking_token_budget"),
+                                  ("other", "generic", None)]:
+        project.data["model"] = model
+        assert prov.limits_for(project).profile == profile
+        assert asyncio.run(prov.run_turn(project, "hi", ctx, UI()))[1] == "ok"
+        body = srv.requests[-1]
+        if field:
+            assert body[field] == 256 and body["max_tokens"] == 1024
+        else:
+            assert body["num_ctx"] == 8192 and body["max_completion_tokens"] == 1024
+            assert "max_tokens" not in body and "reasoning_budget_tokens" not in body
+
+
+def test_custom_fork_limits(project):
+    prov, srv, ctx = _setup(project, [text_reply("ok")])
+    project.data.update(thinking="off", context_limits=dict(total=100000, thinking=300,
+                        api_total="options.num_ctx", api_thinking="options.thinking"))
+    asyncio.run(prov.run_turn(project, "hello", ctx, UI()))
+    assert srv.requests[0]["options"] == {"num_ctx": 100000}
+
+
+def test_call_limit_blocks_write(project):
+    prov, srv, ctx = _setup(project, [tool_reply("Write", dict(path="bad", content="x"*500))])
+    project.data["context_limits"] = {"tool_call": 10}
+    reply, status = asyncio.run(prov.run_turn(project, "write", ctx, UI()))
+    assert status == "stopped" and "F8" in reply and not (project.workspace / "bad").exists()
+
+
+def test_adaptive_results(project, monkeypatch):
+    async def dispatch(*args):
+        return "x" * 40000
+    monkeypatch.setattr(tools, "dispatch", dispatch)
+    prov, srv, ctx = _setup(project, [tool_reply("Grep", {}), text_reply("ok")])
+    project.data["context_limits"] = {"result_Grep": 256, "cpt": 3}
+    assert asyncio.run(prov.run_turn(project, "find", ctx, UI()))[1] == "ok"
+    result = srv.requests[1]["messages"][-1]["content"]
+    assert "log_read ref=" in result and len(result) <= 768
+
+
+@pytest.mark.parametrize("key", ["answer", "thinking"])
+def test_local_stream_cap(project, key):
+    prov, srv, ctx = _setup(project, [text_reply("abcdefghijk", reasoning="abcdefghijk")])
+    project.data["context_limits"] = {key: 2, "cpt": 2}
+    reply, status = asyncio.run(prov.run_turn(project, "test", ctx, UI()))
+    assert status == "stopped" and "F8" in reply
+    if key == "answer":
+        assert reply.startswith("abcd\n")
+    assert "abcde" not in reply
+
+
+def test_zero_chat_keeps_current_request(project):
+    prov, srv, ctx = _setup(project, [text_reply("ok")])
+    project.wire.extend([{"role": "user", "content": "old"}, {"role": "assistant", "content": "old"}])
+    project.data["context_limits"] = {"chat": 0}
+    asyncio.run(prov.run_turn(project, "new", ctx, UI()))
+    msgs = srv.requests[0]["messages"]
+    assert len(msgs) == 2 and msgs[-1]["content"].endswith("new")

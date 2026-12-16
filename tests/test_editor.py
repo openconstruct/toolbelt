@@ -79,6 +79,9 @@ def test_file_popup_editor_diff_revert_and_delete(project):
             assert isinstance(app.screen, editor.FileAction)
             assert [str(b.label) for b in app.screen.query(Button)] == [
                 "Edit", "Diff", "Cancel", "Delete"]
+            buttons = list(app.screen.query(Button))
+            assert len({b.region.y for b in buttons}) == 1
+            assert all(b.region.height == 1 and b.region.width == 8 for b in buttons)
             await pilot.click("#file-edit")
             await pilot.pause()
             assert isinstance(app.screen, editor.EditorScreen)
@@ -86,6 +89,7 @@ def test_file_popup_editor_diff_revert_and_delete(project):
             assert area.language == "python"
             area.text = "x = 2\n"
             await pilot.pause()
+            assert all(b.region.height == 1 and b.region.width == 8 for b in app.screen.query(Button))
             assert app.screen.query_one("#editor-save", Button).variant == "warning"
             await pilot.press("ctrl+s")
             await pilot.pause()
@@ -105,6 +109,8 @@ def test_file_popup_editor_diff_revert_and_delete(project):
             assert app.screen.query_one("#diff-right", TextArea).text == "x = 2\n"
             assert app.screen.query_one("#diff-left", editor.DiffTextArea).changed_lines == {0}
             assert app.screen.query_one("#diff-right", editor.DiffTextArea).changed_lines == {0}
+            assert all(b.region.height == 1 for b in app.screen.query(Button))
+            assert app.screen.query_one("#diff-revert").region.width == 24
             await pilot.click("#diff-revert")
             await pilot.pause()
             assert code.read_text() == "x = 1\n"
@@ -118,6 +124,7 @@ def test_file_popup_editor_diff_revert_and_delete(project):
             await pilot.click("#file-delete")
             await pilot.pause()
             assert isinstance(app.screen, toolbelt.Confirm)
+            assert all(b.region.height == 1 and b.region.width == 8 for b in app.screen.query(Button))
             await pilot.click("#c-yes")
             await pilot.pause()
             assert not code.exists()

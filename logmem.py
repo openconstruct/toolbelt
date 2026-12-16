@@ -13,11 +13,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import math
-import os
+import itertools
 import re
 import sqlite3
 import threading
 from pathlib import Path
+
+import logfiles
 
 # --- retrieval tuning ---------------------------------------------------------
 
@@ -118,32 +120,52 @@ def split_chunks(text: str, target: int | None = None) -> list[str]:
 # --- the log writer -------------------------------------------------------------
 
 def append_entry(logs_dir: Path, who: str, text: str, when: dt.datetime | None = None) -> Path:
-    """Append one entry to today's log. One write call per entry."""
-    when = when or dt.datetime.now()
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    path = logs_dir / f"{when:%Y-%m-%d}.log"
-    body = (text or "").rstrip()
-    # A line that looks like an entry header would split the entry on reindex.
-    body = re.sub(r"(?m)^### \[", "#​## [", body)
-    label = re.sub(r"\s+", " ", str(who or "entry")).strip()[:160]
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"### [{when:%Y-%m-%d %H:%M}] {label}\n{body}\n\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    return path
+    return logfiles.append(logs_dir, who, text or "", when)[0]
 
 
-# --- the index ------------------------------------------------------------------
-
+# A hit stores a byte span and a part number. Several chunks of a long
+# entry share one span. Reuse split_chunks to reconstruct their headers.
 _SCHEMA = """
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
-    text, date UNINDEXED, stamp UNINDEXED, source UNINDEXED, idx UNINDEXED,
-    tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(text, content='', tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS spans (
+    id INTEGER PRIMARY KEY, day TEXT, idx INTEGER, pos INTEGER, size INTEGER, part INTEGER,
+    UNIQUE(day, idx));
 CREATE TABLE IF NOT EXISTS files (
-    source TEXT PRIMARY KEY, offset INTEGER NOT NULL, next_idx INTEGER NOT NULL,
-    tail_hash TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    day TEXT PRIMARY KEY, offset INTEGER, next_idx INTEGER, tail_hash TEXT, archive TEXT);
 """
+
+_HEADER = re.compile(rb"^### \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]")
+
+
+def _entries(stream):
+    buf = bytearray()
+    for line in stream:
+        if _HEADER.match(line) and buf:
+            if not buf.endswith(b"\n\n"):
+                return
+            yield bytes(buf)
+            buf.clear()
+        buf.extend(line)
+    if buf.endswith(b"\n\n"):
+        yield bytes(buf)
+
+
+def _groups(stream):
+    """Group adjacent short entries just as split_chunks does."""
+    start = stream.tell()
+    group = []
+    length = 0
+    for entry in _entries(stream):
+        size = len(entry.decode("utf-8", "replace").strip())
+        if group and length + 2 + size > CHUNK_CHARS:
+            raw = b"".join(group)
+            yield start, raw
+            start += len(raw)
+            group, length = [], 0
+        length += size + (2 if group else 0)
+        group.append(entry)
+    if group:
+        yield start, b"".join(group)
 
 
 def point_id(source: str, idx: int) -> int:
@@ -155,141 +177,136 @@ class LogStore:
         self.logs_dir = Path(logs_dir)
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
+        self._maintenance_day = None
         self.db = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
         try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            self._check_stamp()
             self.db.executescript(_SCHEMA)
-            cols = {r[1] for r in self.db.execute("PRAGMA table_info(files)")}
-            if "tail_hash" not in cols:
-                self.db.execute("ALTER TABLE files ADD COLUMN tail_hash TEXT NOT NULL DEFAULT ''")
-                self.db.commit()
-        except sqlite3.OperationalError as exc:
+        except sqlite3.Error:
             self.db.close()
-            raise RuntimeError(f"log search needs SQLite with FTS5: {exc}") from exc
-        self._check_stamp()
+            raise
 
-    def close(self) -> None:
+    def close(self):
         with self._lock:
-            try:
-                self.db.close()
-            except Exception:
-                pass
+            self.db.close()
 
-    def _check_stamp(self) -> None:
-        """The index is only valid for the chunking that built it; on any change
-        (or an index from the embedding era), drop it and let index() rebuild."""
-        stamp = f"fts|chunk={CHUNK_CHARS}"
+    def _check_stamp(self):
+        stamp = f"spans-v1|chunk={CHUNK_CHARS}"
         row = self.db.execute("SELECT value FROM meta WHERE key='embedder'").fetchone()
         if row and row[0] == stamp:
             return
         with self.db:
-            self.db.execute("DROP TABLE IF EXISTS vecs")
-            self.db.execute("DELETE FROM chunks")
-            self.db.execute("DELETE FROM files")
-            self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('embedder', ?)",
-                            (stamp,))
-        self.db.execute("VACUUM")
+            self.db.execute("BEGIN")
+            for table in ("vecs", "chunks", "spans", "files"):
+                self.db.execute(f"DROP TABLE IF EXISTS {table}")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('embedder', ?)", (stamp,))
+        if row:
+            self.db.execute("VACUUM")
 
-    # indexing
-    def log_files(self) -> list[Path]:
-        if not self.logs_dir.exists():
-            return []
-        return sorted(p for p in self.logs_dir.glob("*.log") if DATE_RE.fullmatch(p.stem))
+    def maintain(self):
+        with self._lock:
+            today = dt.date.today()
+            if self._maintenance_day == today:
+                return 0
+            count = logfiles.archive_logs(self.logs_dir, today)
+            self._maintenance_day = today
+            return count
+
+    def log_files(self):
+        return list(logfiles.daily_files(self.logs_dir).values())
 
     @staticmethod
-    def _tail_hash(path: Path, offset: int) -> str:
-        if offset <= 0:
-            return ""
+    def _tail_hash(fh, offset):
         start = max(0, offset - 4096)
-        with path.open("rb") as fh:
-            fh.seek(start)
-            return hashlib.sha256(fh.read(offset - start)).hexdigest()
+        fh.seek(start)
+        return hashlib.sha256(fh.read(offset - start)).hexdigest()
 
-    def index(self) -> int:
-        """Embed whatever was appended since the last pass. Returns new chunk count."""
+    def _reset(self):
+        # Contentless FTS5 on older SQLite versions supports delete-all.
+        with self.db:
+            self.db.execute("INSERT INTO chunks(chunks) VALUES('delete-all')")
+            self.db.execute("DELETE FROM spans")
+            self.db.execute("DELETE FROM files")
+
+    def index(self):
+        """Skip unchanged archives. Stored offsets refer to decompressed bytes."""
         with self._lock:
+            paths = logfiles.daily_files(self.logs_dir)
+            cursors = {r[0]: r[1:] for r in self.db.execute(
+                "SELECT day,offset,next_idx,tail_hash,archive FROM files")}
+            if cursors.keys() - paths.keys():
+                self._reset()
+                cursors.clear()
             added = 0
-            cursors = {r[0]: (r[1], r[2], r[3] or "") for r in
-                       self.db.execute("SELECT source, offset, next_idx, tail_hash FROM files")}
-            present = {p.name for p in self.log_files()}
-            for gone in set(cursors) - present:
-                self._drop(gone)
-            for path in self.log_files():
-                offset, next_idx, tail_hash = cursors.get(path.name, (0, 0, ""))
-                size = path.stat().st_size
-                rewritten = size < offset or (
-                    offset > 0 and tail_hash and self._tail_hash(path, offset) != tail_hash)
-                if rewritten:                    # file was rewritten: start over
-                    self._drop(path.name)
-                    offset, next_idx, tail_hash = 0, 0, ""
-                if size == offset:
-                    if offset and not tail_hash:
-                        with self.db:
-                            self.db.execute("UPDATE files SET tail_hash=? WHERE source=?",
-                                            (self._tail_hash(path, offset), path.name))
+            for day, path in paths.items():
+                offset, idx, tail, archived = cursors.get(day, (0, 0, "", ""))
+                st = path.stat()
+                version = f"{st.st_ino}:{st.st_size}:{st.st_ctime_ns}" if path.suffix == ".gz" else ""
+                if version and version == archived:
                     continue
-                with path.open("rb") as fh:
-                    fh.seek(offset)
-                    raw = fh.read(size - offset)
-                # Index only whole entries. Each entry is one write ending "\n\n";
-                # if a write is still in flight, stop before its header.
-                if not raw.endswith(b"\n\n"):
-                    cut = raw.rfind(b"\n### [")
-                    if cut < 0:
+                with logfiles.open_log(path) as fh:
+                    if offset and ((not version and st.st_size < offset)
+                                   or self._tail_hash(fh, offset) != tail):
+                        self._reset()
+                        return self.index()
+                    if not version and offset == st.st_size and not archived:
                         continue
-                    raw = raw[:cut + 1]
-                chunks = split_chunks(raw.decode("utf-8", "replace"))
-                new_offset = offset + len(raw)
-                self._write(path.name, path.stem, new_offset, next_idx, chunks,
-                            self._tail_hash(path, new_offset))
-                added += len(chunks)
+                    fh.seek(offset)
+                    with self.db:
+                        for pos, raw in _groups(fh):
+                            chunks = split_chunks(raw.decode("utf-8", "replace"))
+                            for part, text in enumerate(chunks):
+                                rid = self.db.execute(
+                                    "INSERT INTO spans(day, idx, pos, size, part) VALUES(?,?,?,?,?)",
+                                    (day, idx, pos, len(raw), part)).lastrowid
+                                self.db.execute("INSERT INTO chunks(rowid,text) VALUES(?,?)", (rid, text))
+                                idx += 1
+                                added += 1
+                            offset = pos + len(raw)
+                        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
+                                        (day, offset, idx, self._tail_hash(fh, offset), version))
             return added
 
-    def _drop(self, source: str) -> None:
-        with self.db:
-            self.db.execute("DELETE FROM chunks WHERE source=?", (source,))
-            self.db.execute("DELETE FROM files WHERE source=?", (source,))
+    def _hits(self, rows):
+        """Read each matched day in order, then restore search rank."""
+        hits = {}
+        for day, grouped in itertools.groupby(sorted(rows), key=lambda r: r[0]):
+            if not DATE_RE.fullmatch(day):
+                raise ValueError("Invalid date in search index")
+            path = self.logs_dir / (day + ".log")
+            if not path.exists():
+                path = path.with_suffix(".log.gz")
+            with logfiles.open_log(path) as fh:
+                previous = None
+                for _, idx, pos, size, part in grouped:
+                    if pos != previous:
+                        fh.seek(pos)
+                        pieces = split_chunks(fh.read(size).decode("utf-8", "replace"))
+                        previous = pos
+                    text = pieces[part]
+                    m = STAMP_RE.search(text)
+                    source = day + ".log"
+                    hits[day, idx] = dict(point_id=point_id(source, idx), text=text, date=day,
+                                          stamp=m[1] if m else day, source=source, idx=idx)
+        return [hits[r[0], r[1]] for r in rows]
 
-    def _write(self, source: str, day: str, offset: int, next_idx: int, chunks: list[str],
-               tail_hash: str = "") -> None:
-        rows = []
-        for i, text in enumerate(chunks):
-            idx = next_idx + i
-            m = STAMP_RE.search(text)
-            rows.append((point_id(source, idx), text, day, m.group(1) if m else day, source, idx))
-        with self.db:
-            self.db.executemany(
-                "INSERT INTO chunks(rowid, text, date, stamp, source, idx) VALUES (?,?,?,?,?,?)", rows)
-            self.db.execute(
-                "INSERT INTO files(source, offset, next_idx, tail_hash) VALUES (?,?,?,?) "
-                "ON CONFLICT(source) DO UPDATE SET offset=excluded.offset, "
-                "next_idx=excluded.next_idx, tail_hash=excluded.tail_hash",
-                (source, offset, next_idx + len(chunks), tail_hash))
-
-    # search
-    def _row(self, pid: int) -> dict | None:
-        r = self.db.execute("SELECT text, date, stamp, source, idx FROM chunks WHERE rowid=?",
-                            (pid,)).fetchone()
-        if r is None:
-            return None
-        return {"point_id": pid, "text": r[0], "date": r[1], "stamp": r[2],
-                "source": r[3], "idx": int(r[4])}
-
-    def _keyword(self, query, limit, date_from, date_to) -> list[dict]:
+    def _keyword(self, query, limit, date_from, date_to):
         match = fts_query(query)
         if not match:
             return []
-        sql = "SELECT rowid FROM chunks WHERE chunks MATCH ?"
-        params: list = [match]
+        sql = ("SELECT day,idx,pos,size,part FROM chunks JOIN spans ON spans.id=chunks.rowid "
+               "WHERE chunks MATCH ?")
+        params = [match]
         if date_from:
-            sql += " AND date >= ?"
+            sql += " AND day >= ?"
             params.append(date_from)
         if date_to:
-            sql += " AND date <= ?"
+            sql += " AND day <= ?"
             params.append(date_to)
-        sql += " ORDER BY bm25(chunks) LIMIT ?"
-        params.append(int(limit))
-        return [h for h in (self._row(r[0]) for r in self.db.execute(sql, params)) if h]
+        rows = self.db.execute(sql + " ORDER BY bm25(chunks) LIMIT ?", (*params, limit)).fetchall()
+        return rows
 
     def search(self, query: str, limit: int = 5, date_from: str | None = None,
                date_to: str | None = None) -> list[dict]:
@@ -300,37 +317,41 @@ class LogStore:
         with self._lock:
             self.index()
             pool = max(int(limit) * 3, 12)
-            hits = self._keyword(query, pool, date_from, date_to)
-            for rank, hit in enumerate(hits):
-                hit["score"] = 1.0 / (RRF_K + rank) + recency_bonus(hit["date"])
-            return sorted(hits, key=lambda h: h["score"], reverse=True)[:int(limit)]
+            rows = self._keyword(query, pool, date_from, date_to)
+            scored = [(1.0 / (RRF_K + rank) + recency_bonus(row[0]), row)
+                      for rank, row in enumerate(rows)]
+            best = sorted(scored, key=lambda item: item[0], reverse=True)[:int(limit)]
+            hits = self._hits([row for _, row in best])
+            for hit, (score, _) in zip(hits, best):
+                hit["score"] = score
+            return hits
 
     def chunks_between(self, date_from: str, date_to: str, start: int = 0,
                        limit: int = 10) -> tuple[list[dict], int]:
         """Chunks in time order for a date range, paged. Returns (page, total)."""
         with self._lock:
             self.index()
-            where = "FROM chunks WHERE date >= ? AND date <= ?"
+            where = "FROM spans WHERE day >= ? AND day <= ?"
             total = self.db.execute(f"SELECT count(*) {where}", (date_from, date_to)).fetchone()[0]
-            pids = self.db.execute(f"SELECT rowid {where} ORDER BY date, idx LIMIT ? OFFSET ?",
+            rows = self.db.execute(f"SELECT day,idx,pos,size,part {where} ORDER BY day,idx LIMIT ? OFFSET ?",
                                    (date_from, date_to, int(limit), int(start))).fetchall()
-            return [h for h in (self._row(p[0]) for p in pids) if h], total
+            return self._hits(rows), total
 
     def chunk(self, source: str, idx: int) -> dict | None:
         with self._lock:
             self.index()
-            return self._row(point_id(source, int(idx)))
+            rows = self.db.execute("SELECT day,idx,pos,size,part FROM spans WHERE day=? AND idx=?",
+                                   (Path(source).stem, idx)).fetchall()
+            return self._hits(rows)[0] if rows else None
 
-    def dates(self) -> list[tuple[str, int, int]]:
-        """[(date, bytes, entries)] oldest first."""
-        out = []
-        for p in self.log_files():
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            out.append((p.stem, p.stat().st_size, len(STAMP_RE.findall(text))))
-        return out
+    def dates(self):
+        with self._lock:
+            out = []
+            for day, path in logfiles.daily_files(self.logs_dir).items():
+                with logfiles.open_log(path) as fh:
+                    count = sum(bool(_HEADER.match(line)) for line in fh)
+                out.append((day, path.stat().st_size, count))
+            return out
 
 
 # --- rendering for the tools ------------------------------------------------------
