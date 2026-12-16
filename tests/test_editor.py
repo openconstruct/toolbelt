@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from textual.widgets import Button, Checkbox, DirectoryTree, TextArea
 
 import diffstore
@@ -145,3 +146,19 @@ def test_diff_revert_disabled_on_empty_and_scrolls_sync(project):
             assert left.scroll_y == right.scroll_y == 20
 
     asyncio.run(go())
+
+
+def test_links_leading_outside_the_workspace(tmp_path):
+    ws, out = tmp_path / "ws", tmp_path / "out"
+    ws.mkdir()
+    out.mkdir()
+    (out / "f").write_text("keep")
+    (ws / "link").symlink_to(out / "f")
+    (ws / "dir").symlink_to(out)
+    for path in (ws / "link", ws / "dir" / "f"):
+        with pytest.raises(OSError, match="outside the workspace"):
+            diffstore.save_with_backup(ws, path, b"new")
+    with pytest.raises(OSError, match="outside the workspace"):
+        diffstore.delete_with_backup(ws, ws / "dir" / "f")
+    assert diffstore.delete_with_backup(ws, ws / "link") is None
+    assert not (ws / "link").is_symlink() and (out / "f").read_text() == "keep"

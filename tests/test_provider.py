@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
 import logmem
 import provider as P
@@ -286,3 +287,28 @@ def test_many_cut_offs_fit_a_small_window(project):
     text = (project.workspace / "g.js").read_text()
     assert [l for l in text.splitlines() if l.startswith("part")] == [f"part {n}" for n in range(6)]
     assert text.count("x = 1;\n") == 24000
+
+
+@pytest.mark.parametrize("failures, ok", [(2, True), (3, False)])
+def test_connection_failures_are_retried_before_the_first_chunk(monkeypatch, failures, ok):
+    monkeypatch.setattr(P, "CONNECTION_BACKOFF", (0.0, 0.0))
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= failures:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, content=b'data: {"n": 1}\n\ndata: [DONE]\n\n')
+
+    prov = P.Provider()
+    prov.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def collect():
+        return [c async for c in prov._stream({})]
+
+    if ok:
+        assert asyncio.run(collect()) == [{"n": 1}]
+    else:
+        with pytest.raises(httpx.ConnectError):
+            asyncio.run(collect())
+    assert len(calls) == 3

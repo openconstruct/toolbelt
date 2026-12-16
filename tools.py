@@ -12,6 +12,7 @@ workspace.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob as _globmod
 import hashlib
 import ipaddress
@@ -61,7 +62,7 @@ class ToolContext:
     write_roots: list
     store: "logmem.LogStore | None" = None
     page_chars: int = READ_MAX_CHARS
-    read_files: dict = field(default_factory=dict)   # path -> mtime_ns at last read/write
+    read_files: dict = field(default_factory=dict)   # path -> sha256 at last read/write
     project_root: Path | None = None
 
 
@@ -137,34 +138,49 @@ def _resolve(ctx: ToolContext, path: str, *, for_write: bool = False) -> Path:
 
 
 def _filter_protected_lines(ctx: ToolContext, lines: list[str]) -> list[str]:
-    """Drop Grep/Glob result lines whose filename is protected."""
+    """Drop Grep result lines whose file is protected. A line is either a bare
+    path or "path\0rest" (--null), which comes back as "path:rest" for a match
+    and "path-rest" for a context line."""
     protected = [str(r) for r in _protected_roots(ctx)]
     allowed = [str(r) for r in _allowed_roots(ctx)]
     out = []
     for line in lines:
-        path = line.split(":", 1)[0]
+        path, nul, rest = line.partition("\0")
         try:
             candidate = Path(path).resolve()
         except (OSError, RuntimeError):
             continue
         if _is_env_file(candidate) or diffstore.is_diff_path(ctx.workspace, candidate):
             continue
-        in_project = any(line == r or line.startswith(r + os.sep) for r in allowed)
+        in_project = any(path == r or path.startswith(r + os.sep) for r in allowed)
         if not in_project:
             continue
-        if any(path == r or path.startswith(r + os.sep)
-               or line.startswith(r + os.sep) for r in protected):
+        if any(path == r or path.startswith(r + os.sep) for r in protected):
             continue
+        if nul:
+            numbered = re.match(r"\d+([:-])", rest)
+            line = path + (numbered.group(1) if numbered else ":") + rest
         out.append(line)
     return out
 
 
+def _env_files(roots: list[Path]) -> list[Path]:
+    """Every .env file at any depth under `roots`. A symlink is followed, so the
+    mask lands on the file holding the secrets."""
+    found = []
+    for root in roots:
+        if any(o != root and sandbox.is_within(root, [o]) for o in roots):
+            continue        # walked as part of the outer root
+        for base, dirs, files in os.walk(root):
+            for name in files:
+                p = Path(base) / name
+                if _is_env_file(p):
+                    found.append(p.resolve())
+    return found
+
+
 def _mask_paths(ctx: ToolContext) -> list[Path]:
-    paths = _protected_roots(ctx)
-    for root in ctx.write_roots:
-        root = Path(root)
-        if root.is_dir():
-            paths += [p for p in root.glob(".env*") if _is_env_file(p)]
+    paths = _protected_roots(ctx) + _env_files(_allowed_roots(ctx))
     # Never mask the workspace itself or an ancestor of it.
     out = []
     for p in paths:
@@ -182,23 +198,22 @@ def _enforce_write(ctx: ToolContext, p: Path) -> None:
         raise ToolDenied(sandbox.refusal(p, ctx.write_roots))
 
 
-def _mark_read(ctx: ToolContext, p: Path) -> None:
-    try:
-        ctx.read_files[str(p)] = p.stat().st_mtime_ns
-    except OSError:
-        pass
+def _mark_read(ctx: ToolContext, p: Path, digest: str) -> None:
+    ctx.read_files[str(p)] = digest
 
 
-def _check_fresh(ctx: ToolContext, p: Path) -> None:
+def _check_fresh(ctx: ToolContext, p: Path, data: bytes) -> None:
+    """`data` is what is on disk now."""
     seen = ctx.read_files.get(str(p))
     if seen is None:
         raise ToolDenied(f"refused: read {p} before modifying it.")
-    try:
-        if p.stat().st_mtime_ns != seen:
-            raise ToolDenied(f"refused: {p} changed on disk since you last read it. "
-                             f"Read it again before modifying it.")
-    except FileNotFoundError:
-        pass
+    if _digest(data) != seen:
+        raise ToolDenied(f"refused: {p} changed on disk since you last read it. "
+                         f"Read it again before modifying it.")
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _atomic_write(p: Path, data: bytes) -> None:
@@ -253,21 +268,23 @@ def fs_read(ctx, path: str, offset: int = 1, limit: int | None = None) -> str:
     lim = READ_DEFAULT_LIMIT if limit is None else max(1, int(limit))
     if p.suffix.lower() == ".pdf":
         lines = _pdf_text(p).split("\n")
-        _mark_read(ctx, p)
+        _mark_read(ctx, p, _file_hash(p))
         return _window(ctx, lines[start - 1:start - 1 + lim], start, len(lines),
                        "[PDF text; figures not included]\n")
     if p.stat().st_size > MAX_TEXT_FILE_BYTES:
         raise ValueError(f"file too large (cap {MAX_TEXT_FILE_BYTES} bytes): {p}")
     picked, total = [], 0
+    digest = hashlib.sha256()
     with p.open("rb") as f:
         if b"\0" in f.read(8192):
             raise ValueError(f"{p} looks binary; use Bash (file, xxd, strings) instead.")
         f.seek(0)
         for raw in f:
+            digest.update(raw)
             total += 1
             if total >= start and len(picked) < lim:
                 picked.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
-    _mark_read(ctx, p)
+    _mark_read(ctx, p, digest.hexdigest())
     return _window(ctx, picked, start, total)
 
 
@@ -279,9 +296,9 @@ def fs_write(ctx, path: str, content: str) -> str:
         raise ValueError(f"content too large ({len(b)} bytes)")
     existed = p.exists()
     if existed:
-        _check_fresh(ctx, p)
+        _check_fresh(ctx, p, p.read_bytes())
     diffstore.save_with_backup(ctx.workspace, p, b)
-    _mark_read(ctx, p)
+    _mark_read(ctx, p, _digest(b))
     return f"{'Overwrote' if existed else 'Created'} {p} ({len(b):,} bytes)"
 
 
@@ -290,13 +307,14 @@ def fs_append(ctx, path: str, content: str) -> str:
     _enforce_write(ctx, p)
     if not p.is_file():
         raise FileNotFoundError(f"{p} does not exist; create it with Write")
-    _check_fresh(ctx, p)
+    old = p.read_bytes()
+    _check_fresh(ctx, p, old)
     b = str(content).encode("utf-8")
-    data = p.read_bytes() + b
+    data = old + b
     if len(data) > MAX_WRITE_BYTES:
         raise ValueError(f"file would be too large ({len(data)} bytes)")
     diffstore.save_with_backup(ctx.workspace, p, data)
-    _mark_read(ctx, p)
+    _mark_read(ctx, p, _digest(data))
     lines = data.count(b"\n") + (not data.endswith(b"\n"))
     return f"Appended {len(b):,} bytes to {p} (now {lines:,} lines)"
 
@@ -306,12 +324,13 @@ def fs_edit(ctx, path: str, old: str, new: str, replace_all: bool = False) -> st
     _enforce_write(ctx, p)
     if not p.is_file():
         raise FileNotFoundError(str(p))
-    _check_fresh(ctx, p)
+    data = p.read_bytes()
+    _check_fresh(ctx, p, data)
     if not old:
         raise ValueError("old must not be empty")
     if old == new:
         raise ValueError("old and new are identical; nothing to change")
-    text = p.read_bytes().decode("utf-8")
+    text = data.decode("utf-8")
     n = text.count(old)
     if n == 0:
         hint = (" (the text exists but surrounding whitespace differs)"
@@ -320,8 +339,9 @@ def fs_edit(ctx, path: str, old: str, new: str, replace_all: bool = False) -> st
     if n > 1 and not replace_all:
         raise ValueError(f"old string appears {n} times; pass replace_all or add context")
     out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    diffstore.save_with_backup(ctx.workspace, p, out.encode("utf-8"))
-    _mark_read(ctx, p)
+    encoded = out.encode("utf-8")
+    diffstore.save_with_backup(ctx.workspace, p, encoded)
+    _mark_read(ctx, p, _digest(encoded))
     return f"Edited {p} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
 
@@ -415,9 +435,11 @@ def fs_grep(ctx, pattern: str, path: str | None = None, glob: str | None = None,
             argv += ["--type", type]
         if glob:
             argv += ["--glob", glob]
+        if output_mode != "files_with_matches":
+            argv.append("--null")
         argv += ["--", pattern, target]
     else:
-        argv = ["grep", "-r", "-I", "--exclude-dir=.git", "--exclude-dir=.diff"]
+        argv = ["grep", "-r", "-H", "-I", "--exclude-dir=.git", "--exclude-dir=.diff"]
         argv.append({"files_with_matches": "-l", "count": "-c"}.get(output_mode, "-n"))
         if ignore_case:
             argv.append("-i")
@@ -427,6 +449,8 @@ def fs_grep(ctx, pattern: str, path: str | None = None, glob: str | None = None,
             for flag, val in (("-A", after), ("-B", before), ("-C", context)):
                 if val:
                     argv += [flag, str(int(val))]
+        if output_mode != "files_with_matches":
+            argv.append("-Z")
         argv += ["-E", "-e", pattern, target]
     res = run_process(argv, timeout_s=30, max_output=4_000_000)
     if res["timed_out"] or (res["exit_code"] not in (0, 1) and not res["truncated"]):
@@ -444,12 +468,27 @@ def fs_grep(ctx, pattern: str, path: str | None = None, glob: str | None = None,
 
 # --- processes --------------------------------------------------------------------
 
+_SECRET_MARKERS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "OPENAI")
+
+
+def _is_secret_name(name: str) -> bool:
+    return any(s in name.upper() for s in _SECRET_MARKERS)
+
+
 def _clean_env() -> dict:
-    env = dict(os.environ)
-    for k in list(env):
-        if any(s in k.upper() for s in ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "OPENAI")):
-            env.pop(k, None)
-    return env
+    return {k: v for k, v in os.environ.items() if not _is_secret_name(k)}
+
+
+_withheld_logged = False
+
+
+def _log_withheld_env() -> None:
+    """Once per process, name (never the values) what Bash does not get."""
+    global _withheld_logged
+    names = sorted(k for k in os.environ if _is_secret_name(k))
+    if names and not _withheld_logged:
+        _withheld_logged = True
+        config.log(f"Bash environment: withheld {', '.join(names)}")
 
 
 def run_process(argv: list, *, timeout_s: float = SHELL_TIMEOUT_S, max_output: int = SHELL_MAX_OUTPUT,
@@ -585,7 +624,7 @@ def _capture_bash_changes(ctx, snapshot) -> None:
 
 
 _READ_ONLY_COMMANDS = {
-    "cat", "date", "df", "du", "echo", "env", "file", "grep", "head", "hostname",
+    "cat", "date", "df", "du", "echo", "file", "grep", "head", "hostname",
     "id", "ls", "more", "less", "printenv", "printf", "pwd", "rg", "stat", "tail",
     "tree", "type", "uname", "wc", "which", "whoami",
 }
@@ -643,6 +682,7 @@ def bash(ctx, command: str, timeout_s=None, cancel=None) -> str:
                                   visible_roots=_allowed_roots(ctx))
     except sandbox.SandboxUnavailable as exc:
         raise ToolDenied(str(exc))
+    _log_withheld_env()
     snapshot = _snapshot_workspace(ctx) if _bash_may_mutate(command) else None
     try:
         r = run_process(argv, timeout_s=t, cwd=str(ctx.workspace), cancel=cancel)
@@ -688,7 +728,9 @@ _WEB_CACHE: dict = {}
 _WEB_LOCK = threading.Lock()
 
 
-def _validate_public_url(u: str) -> None:
+def _validate_public_url(u: str) -> list[str]:
+    """The addresses of u's host, all checked to be public. The caller must connect
+    to one of these: resolving the name again could give a different answer."""
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("url must be http(s) with a host")
@@ -704,6 +746,33 @@ def _validate_public_url(u: str) -> None:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global:
             raise ToolDenied(f"refused: {parsed.hostname} resolves to non-public address {ip}.")
+    return list(dict.fromkeys(info[4][0] for info in infos))
+
+
+@contextlib.contextmanager
+def _pinned_get(u: str):
+    """Streaming GET of u over a checked address. Host header, TLS SNI and
+    certificate check still use the host name."""
+    import httpx
+    url = httpx.URL(u)
+    # validate the host httpx parsed, not a second parser's reading of the string
+    addresses = _validate_public_url(str(url))
+    headers = {"user-agent": "Mozilla/5.0 (X11; Linux x86_64) toolbelt/1.0",
+               "host": url.netloc.decode("ascii")}
+    with httpx.Client(timeout=15, follow_redirects=False) as client:
+        for n, address in enumerate(addresses, 1):
+            request = client.build_request("GET", url.copy_with(host=address), headers=headers,
+                                           extensions={"sni_hostname": url.raw_host.decode("ascii")})
+            try:
+                response = client.send(request, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if n == len(addresses):
+                    raise
+        try:
+            yield response
+        finally:
+            response.close()
 
 
 class _TextExtractor(HTMLParser):
@@ -743,15 +812,11 @@ def _web_text(u: str, cancel=None) -> str:
         hit = _WEB_CACHE.get(u)
         if hit and now - hit[0] < 300:
             return hit[1]
-    import httpx
     current = u
     for _ in range(6):
-        _validate_public_url(current)
         if cancel is not None and cancel.is_set():
             raise InterruptedError("WebFetch cancelled")
-        with httpx.stream("GET", current,
-                          headers={"user-agent": "Mozilla/5.0 (X11; Linux x86_64) toolbelt/1.0"},
-                          timeout=15, follow_redirects=False) as r:
+        with _pinned_get(current) as r:
             if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
                 current = urljoin(current, r.headers["location"])
                 continue
@@ -924,7 +989,8 @@ SCHEMAS: dict[str, dict] = {
     "Bash": {"description": "Run a command with bash -c in a sandbox: the workspace is the working "
                             "directory and the only writable place; network is available. Pipes, "
                             "redirects and && work. No state carries between calls. Default timeout "
-                            "120 s, max 600.",
+                            "120 s, max 600. Environment variables with " + ", ".join(_SECRET_MARKERS) +
+                            " in their names are not passed in.",
              "parameters": _obj({"command": _S, "timeout_s": {"type": "number"}}, ["command"])},
     "WebSearch": {"description": "Search the web. Returns titles, URLs and snippets.",
                   "parameters": _obj({"query": _S, "count": {**_I, "description": "Max results (default 5)"}},

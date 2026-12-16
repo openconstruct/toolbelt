@@ -34,6 +34,10 @@ PARTLY_SAVED = ("NOT FINISHED: your reply hit its {limit:,}-token limit (thinkin
 BAD_ARGUMENTS = ("ERROR: this call was NOT run. Its arguments were incomplete or not a valid JSON object, "
                  "so nothing was changed. Send the call again with complete arguments.")
 RATE_LIMIT_BACKOFF = (8.0, 22.0, 45.0)
+CONNECTION_BACKOFF = (1.0, 4.0)
+# Not the read/write timeouts: after minutes of silence, a retry only repeats the wait.
+RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError,
+                httpx.WriteError, httpx.RemoteProtocolError)
 
 
 class APIError(Exception):
@@ -423,26 +427,40 @@ class Provider:
                 "To resume, Read its end and add the rest with Append.")
 
     async def _stream(self, body: dict):
-        """POST a streaming completion; yields parsed SSE chunks. Retries 429s with backoff."""
-        for i in range(len(RATE_LIMIT_BACKOFF) + 1):
-            async with self.client.stream("POST", f"{self.base_url}/chat/completions", json=body,
-                                          headers=self._headers()) as r:
-                if r.status_code == 429 and i < len(RATE_LIMIT_BACKOFF):
-                    await asyncio.sleep(RATE_LIMIT_BACKOFF[i] * (1 + random.uniform(0, 0.3)))
-                    continue
-                if r.status_code >= 400:
-                    raise APIError(r.status_code, (await r.aread()).decode("utf-8", "replace"))
-                async for line in r.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
+        """POST a streaming completion; yields parsed SSE chunks. Retries 429s, and
+        connections that fail before the first chunk, with backoff."""
+        limited = failed = 0
+        started = False
+        while True:
+            try:
+                async with self.client.stream("POST", f"{self.base_url}/chat/completions", json=body,
+                                              headers=self._headers()) as r:
+                    if r.status_code == 429 and limited < len(RATE_LIMIT_BACKOFF):
+                        delay = RATE_LIMIT_BACKOFF[limited] * (1 + random.uniform(0, 0.3))
+                        limited += 1
+                    else:
+                        if r.status_code >= 400:
+                            raise APIError(r.status_code, (await r.aread()).decode("utf-8", "replace"))
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                return
+                            try:
+                                chunk = json.loads(data)
+                            except ValueError:
+                                continue
+                            started = True
+                            yield chunk
                         return
-                    try:
-                        yield json.loads(data)
-                    except ValueError:
-                        continue
-                return
+            except RETRY_ERRORS as exc:
+                if started or failed == len(CONNECTION_BACKOFF):
+                    raise
+                delay = CONNECTION_BACKOFF[failed]
+                failed += 1
+                config.log(f"request failed ({type(exc).__name__}: {exc}); retrying in {delay:.0f}s")
+            await asyncio.sleep(delay)
 
     async def _one_call(self, model, messages, level, parts, ui, max_tokens=MAX_TOKENS):
         request = dict(model=model, messages=messages, tools=tools.schemas(), stream=True,

@@ -1,4 +1,4 @@
-textual[syntax]>=0.60   # TUI, plus syntax highlighting in the editor/diff screens
+textual[syntax]>=0.60,<9  # TUI + syntax highlighting; capped: editor.py overrides a private TextArea method
 textual-plotext        # token graph in the side panel (optional)
 httpx                  # inference client and WebFetch
 ddgs                   # WebSearch

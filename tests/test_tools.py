@@ -1,5 +1,6 @@
 import json
 import asyncio
+import os
 import shutil
 
 import pytest
@@ -147,3 +148,68 @@ def test_reads_are_confined_to_project_directory(ctx, tmp_path):
     assert "DENIED" in run(ctx, "Read", path=str(outside))
     assert "outside secret" not in run(ctx, "Grep", pattern="outside secret", path=str(tmp_path))
     assert tools.SHELL_MAX_OUTPUT == 80_000
+
+
+def _probe(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    ctx = tools.ToolContext(workspace=ws, write_roots=[ws])
+    return ws, ctx
+
+
+def test_nested_env_files_are_masked(tmp_path):
+    ws, ctx = _probe(tmp_path)
+    (ws / "sub" / ".env").write_text("KEY=hidden-value\n")
+    (ws / "sub" / "real.txt").write_text("KEY=linked-value\n")
+    (ws / ".env.local").symlink_to(ws / "sub" / "real.txt")
+    out = tools.bash(ctx, "cat sub/.env .env.local sub/real.txt; true")
+    assert "-value" not in out
+
+
+@pytest.mark.parametrize("have_rg", [True, False])
+def test_grep_context_does_not_leak_env(tmp_path, monkeypatch, have_rg):
+    ws, ctx = _probe(tmp_path)
+    (ws / "sub" / ".env").write_text("KEY=hidden-value\nMARK\nKEY2=hidden-value\n")
+    (ws / "sub" / "a:1-b").write_text("before\nMARK\nafter\n")
+    if not have_rg:
+        monkeypatch.setattr(tools, "_have", lambda exe: False)
+    out = tools.fs_grep(ctx, "MARK", context=1)
+    assert "hidden-value" not in out
+    path = ws / "sub" / "a:1-b"
+    assert out.splitlines() == [f"{path}-1-before", f"{path}:2:MARK", f"{path}-3-after"]
+    assert tools.fs_grep(ctx, "MARK", output_mode="count") == f"{path}:1"
+    assert tools.fs_grep(ctx, "MARK", output_mode="files_with_matches") == str(path)
+
+
+def test_env_command_is_snapshotted():
+    assert tools._bash_may_mutate("env rm f.txt")
+
+
+def test_same_mtime_change_is_detected(tmp_path):
+    ws, ctx = _probe(tmp_path)
+    f = ws / "f.txt"
+    f.write_text("one")
+    tools.fs_read(ctx, "f.txt")
+    before = f.stat()
+    f.write_text("two")
+    os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(tools.ToolDenied, match="changed on disk"):
+        tools.fs_edit(ctx, "f.txt", "two", "three")
+
+
+def test_web_fetch_connects_to_the_checked_address(monkeypatch):
+    import httpx
+    seen = []
+
+    def send(self, request, **kwargs):
+        seen.append(request)
+        return httpx.Response(200, text="ok", request=request)
+
+    monkeypatch.setattr(tools.socket, "getaddrinfo",
+                        lambda *a, **k: [(0, 0, 0, "", ("93.184.216.34", 443))])
+    monkeypatch.setattr(httpx.Client, "send", send)
+    with tools._pinned_get("https://example.test:8443/x?q=1") as r:
+        assert r.status_code == 200
+    assert str(seen[0].url) == "https://93.184.216.34:8443/x?q=1"
+    assert seen[0].headers["host"] == "example.test:8443"
+    assert seen[0].extensions["sni_hostname"] == "example.test"

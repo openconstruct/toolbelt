@@ -27,6 +27,12 @@ def is_diff_path(workspace: Path, path: Path) -> bool:
     return bool(rel.parts and rel.parts[0] == DIFF_DIR)
 
 
+def _require_inside(workspace: Path, path: Path) -> None:
+    """An OSError, which every save/delete caller already reports."""
+    if not Path(path).resolve().is_relative_to(Path(workspace).resolve()):
+        raise PermissionError(f"{path} points outside the workspace; left unchanged")
+
+
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
@@ -75,14 +81,21 @@ def backup(workspace: Path, path: Path) -> Path | None:
 
 
 def save_with_backup(workspace: Path, path: Path, data: bytes) -> None:
+    _require_inside(workspace, path)
     if Path(path).exists():
         backup(workspace, path)
     atomic_write(Path(path), data)
 
 
 def delete_with_backup(workspace: Path, path: Path) -> Path | None:
+    path = Path(path)
+    if path.is_symlink():       # removing a link loses no content
+        _require_inside(workspace, path.parent)
+        path.unlink()
+        return None
+    _require_inside(workspace, path)
     dest = backup(workspace, path)
-    Path(path).unlink()
+    path.unlink()
     return dest
 
 
